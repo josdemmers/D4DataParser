@@ -1,0 +1,485 @@
+﻿<UserControl x:Class="D4DataParser.Views.ParserView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
+             xmlns:i="http://schemas.microsoft.com/xaml/behaviors"
+             xmlns:local="clr-namespace:D4DataParser.Views" 
+             xmlns:viewModels="clr-namespace:D4DataParser.ViewModels" 
+             mc:Ignorable="d" 
+             d:DataContext="{d:DesignInstance Type=viewModels:ParserViewModel}"
+             d:DesignHeight="450" d:DesignWidth="800">
+    <UserControl.Resources>
+        <!-- Centered hint, only visible while the Tag (bound to the item count) is 0. -->
+        <Style x:Key="EmptyHintStyle" TargetType="TextBlock">
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="TextAlignment" Value="Center"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="FontSize" Value="18"/>
+            <Setter Property="Opacity" Value="0.6"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="0">
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Header of the "Item label names" column: right click opens a menu to filter on a label name, the
+             header uses the accent color while the filter is active. The Tag holds the view model. -->
+        <Style x:Key="ItemLabelNameFilterHeaderStyle" TargetType="DataGridColumnHeader" BasedOn="{StaticResource MahApps.Styles.DataGridColumnHeader}">
+            <Setter Property="Tag" Value="{Binding DataContext, RelativeSource={RelativeSource AncestorType=DataGrid}}"/>
+            <Setter Property="ToolTip" Value="{Binding Tag.ItemLabelNameFilterText, RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="ContextMenu">
+                <Setter.Value>
+                    <ContextMenu ItemsSource="{Binding PlacementTarget.Tag.ItemLabelNameFilters, RelativeSource={RelativeSource Self}}">
+                        <ContextMenu.ItemContainerStyle>
+                            <Style TargetType="MenuItem" BasedOn="{StaticResource MahApps.Styles.MenuItem}">
+                                <Setter Property="Header" Value="{Binding Name}"/>
+                                <Setter Property="IsChecked" Value="{Binding IsSelected, Mode=OneWay}"/>
+                                <Setter Property="Command" Value="{Binding PlacementTarget.Tag.SelectItemLabelNameFilterCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                <Setter Property="CommandParameter" Value="{Binding}"/>
+                                <Style.Triggers>
+                                    <Trigger Property="IsChecked" Value="True">
+                                        <Setter Property="FontWeight" Value="Bold"/>
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ContextMenu.ItemContainerStyle>
+                    </ContextMenu>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Tag.IsItemLabelNameFilterActive, RelativeSource={RelativeSource Self}}" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource MahApps.Brushes.Accent}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Header of the "Item labels" column: right click opens a menu to filter on a label number. -->
+        <Style x:Key="ItemLabelIdFilterHeaderStyle" TargetType="DataGridColumnHeader" BasedOn="{StaticResource MahApps.Styles.DataGridColumnHeader}">
+            <Setter Property="Tag" Value="{Binding DataContext, RelativeSource={RelativeSource AncestorType=DataGrid}}"/>
+            <Setter Property="ToolTip" Value="{Binding Tag.ItemLabelIdFilterText, RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="ContextMenu">
+                <Setter.Value>
+                    <ContextMenu ItemsSource="{Binding PlacementTarget.Tag.ItemLabelIdFilters, RelativeSource={RelativeSource Self}}">
+                        <ContextMenu.ItemContainerStyle>
+                            <Style TargetType="MenuItem" BasedOn="{StaticResource MahApps.Styles.MenuItem}">
+                                <Setter Property="Header" Value="{Binding Name}"/>
+                                <Setter Property="IsChecked" Value="{Binding IsSelected, Mode=OneWay}"/>
+                                <Setter Property="Command" Value="{Binding PlacementTarget.Tag.SelectItemLabelIdFilterCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                <Setter Property="CommandParameter" Value="{Binding}"/>
+                                <Style.Triggers>
+                                    <Trigger Property="IsChecked" Value="True">
+                                        <Setter Property="FontWeight" Value="Bold"/>
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ContextMenu.ItemContainerStyle>
+                    </ContextMenu>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Tag.IsItemLabelIdFilterActive, RelativeSource={RelativeSource Self}}" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource MahApps.Brushes.Accent}"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <TabControl>
+            <TabItem Header="Overview">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" MinWidth="150"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*" MinWidth="150"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: start the parsers. They run one at a time, the buttons are disabled meanwhile. -->
+                    <StackPanel Grid.Column="0" Margin="10" MinWidth="150">
+                        <Button Content="Run all parsers" Margin="0,0,0,10" Padding="10,6"
+                                Command="{Binding RunAllParsersCommand}"/>
+                        <Button Content="Binary" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Binary"/>
+                        <Button Content="Affixes" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Affixes"/>
+                        <Button Content="Aspects" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Aspects"/>
+                        <Button Content="Item Types" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Item Types"/>
+                        <Button Content="Paragon" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Paragon"/>
+                        <Button Content="Runes" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Runes"/>
+                        <Button Content="Sigils" Margin="0,0,0,5" Command="{Binding RunParserCommand}" CommandParameter="Sigils"/>
+                        <Button Content="Uniques" Margin="0,0,0,10" Command="{Binding RunParserCommand}" CommandParameter="Uniques"/>
+                        <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" Margin="0,0,0,5"/>
+                        <ProgressBar IsIndeterminate="True" Height="6">
+                            <ProgressBar.Style>
+                                <Style TargetType="ProgressBar" BasedOn="{StaticResource MahApps.Styles.ProgressBar}">
+                                    <Setter Property="Visibility" Value="Hidden"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ProgressBar.Style>
+                        </ProgressBar>
+                    </StackPanel>
+
+                    <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                  ResizeBehavior="PreviousAndNext" ResizeDirection="Columns"/>
+
+                    <!-- Right: all notifications, warnings and errors are coloured. -->
+                    <Grid Grid.Column="2">
+                    <DataGrid ItemsSource="{Binding Notifications}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.RowStyle>
+                            <Style TargetType="DataGridRow" BasedOn="{StaticResource MahApps.Styles.DataGridRow}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Type}" Value="Warn">
+                                        <Setter Property="Foreground" Value="DarkOrange"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Type}" Value="Error">
+                                        <Setter Property="Foreground" Value="Red"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DataGrid.RowStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Time" Binding="{Binding DateTime, StringFormat={}{0:yyyy-MM-dd HH:mm:ss}}"/>
+                            <DataGridTextColumn Header="Type" Binding="{Binding Type}"/>
+                            <DataGridTextColumn Header="Message" Binding="{Binding Message}" Width="*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding Notifications.Count}"
+                               Text="No notifications."/>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <TabItem Header="Binary">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding BinaryClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="2*" MinWidth="150"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="3*" MinWidth="150"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: the generated files. -->
+                    <DataGrid Grid.Column="0"
+                              ItemsSource="{Binding GeneratedFiles}"
+                              SelectedItem="{Binding SelectedGeneratedFile}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="File name" Binding="{Binding FileName}"/>
+                            <DataGridTextColumn Header="Entries" Binding="{Binding EntryCount}"/>
+                            <DataGridTextColumn Header="Path" Binding="{Binding FullPath}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+
+                    <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                  ResizeBehavior="PreviousAndNext" ResizeDirection="Columns"/>
+
+                    <!-- Right: the content of the selected file. -->
+                    <TextBox Grid.Column="2"
+                             Text="{Binding SelectedGeneratedFileContent, Mode=OneWay}"
+                             IsReadOnly="True"
+                             FontFamily="Consolas"
+                             TextWrapping="NoWrap"
+                             HorizontalScrollBarVisibility="Auto"
+                             VerticalScrollBarVisibility="Auto"/>
+
+                    <TextBlock Grid.Column="0"
+                               Margin="10"
+                               Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding GeneratedFiles.Count}"
+                               Text="Double-click the Binary tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Affixes">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding AffixesClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <DataGrid ItemsSource="{Binding Affixes}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="SNO ID" Binding="{Binding IdSno}" Width="100"/>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}" Width="100"/>
+                            <DataGridTextColumn Header="Affix type" Binding="{Binding AffixType}"/>
+                            <DataGridTextColumn Header="Category" Binding="{Binding Category}"/>
+                            <DataGridTextColumn Header="Flags" Binding="{Binding Flags}"/>
+                            <DataGridTextColumn Header="Magic type" Binding="{Binding MagicType}"/>
+                            <DataGridCheckBoxColumn Header="Tempering" Binding="{Binding IsTemperingAvailable, Mode=OneWay}"/>
+                            <DataGridTextColumn Header="Classes" Binding="{Binding AllowedForPlayerClass}"/>
+                            <DataGridTextColumn Header="Tuning prisms" Binding="{Binding TuningPrisms}"/>
+                            <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding Affixes.Count}"
+                               Text="Double-click the Affixes tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Aspects">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding AspectsClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <DataGrid ItemsSource="{Binding Aspects}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="SNO ID" Binding="{Binding IdSno}" Width="100"/>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}" Width="100"/>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}"/>
+                            <DataGridTextColumn Header="Category" Binding="{Binding Category}"/>
+                            <DataGridTextColumn Header="Magic type" Binding="{Binding MagicType}"/>
+                            <DataGridTextColumn Header="Classes" Binding="{Binding AllowedForPlayerClass}"/>
+                            <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding Aspects.Count}"
+                               Text="Double-click the Aspects tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Item Types">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding ItemTypesClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <DataGrid ItemsSource="{Binding ItemTypesView}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="SNO ID" Binding="{Binding SnoId}"/>
+                            <DataGridTextColumn Header="File name" Binding="{Binding FileName}"/>
+                            <DataGridTextColumn Header="Localisation file name" Binding="{Binding FileNameLocalisation}"/>
+                            <DataGridTextColumn Header="Display name" Binding="{Binding DisplayName}"/>
+                            <!-- Right click the Item labels header to filter on a label number, the Item label names
+                                 header to filter on a label name. The two filters work independently. -->
+                            <DataGridTextColumn Header="Item labels" Binding="{Binding ItemLabelsText}"
+                                                HeaderStyle="{StaticResource ItemLabelIdFilterHeaderStyle}"/>
+                            <DataGridTextColumn Header="Item label names" Binding="{Binding ItemLabelNamesText}"
+                                                HeaderStyle="{StaticResource ItemLabelNameFilterHeaderStyle}"/>
+                            <DataGridTextColumn Header="Usable by class" Binding="{Binding UsableByClassText}"/>
+                            <DataGridTextColumn Header="Usable by class names" Binding="{Binding UsableByClassNamesText}"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding ItemTypes.Count}"
+                               Text="Double-click the Item Types tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Paragon">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding ParagonClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MinWidth="150"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*" MinWidth="150"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: the paragon boards. -->
+                    <DataGrid Grid.Column="0"
+                              ItemsSource="{Binding ParagonBoards}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}"/>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+
+                    <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                  ResizeBehavior="PreviousAndNext" ResizeDirection="Columns"/>
+
+                    <!-- Right: the paragon glyphs. -->
+                    <DataGrid Grid.Column="2"
+                              ItemsSource="{Binding ParagonGlyphs}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}"/>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+
+                    <TextBlock Grid.Column="0"
+                               Margin="10"
+                               Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding ParagonBoards.Count}"
+                               Text="Double-click the Paragon tab header to generate the boards."/>
+                    <TextBlock Grid.Column="2"
+                               Margin="10"
+                               Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding ParagonGlyphs.Count}"
+                               Text="Double-click the Paragon tab header to generate the glyphs."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Runes">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding RunesClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <DataGrid ItemsSource="{Binding Runes}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="SNO ID" Binding="{Binding IdSno}"/>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}"/>
+                            <DataGridTextColumn Header="Rune type" Binding="{Binding RuneType}"/>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}"/>
+                            <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding Runes.Count}"
+                               Text="Double-click the Runes tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Sigils">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding SigilsClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <DataGrid ItemsSource="{Binding Sigils}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="SNO ID" Binding="{Binding IdSno}" Width="100"/>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}" Width="100"/>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}"/>
+                            <DataGridTextColumn Header="Type" Binding="{Binding Type}"/>
+                            <DataGridCheckBoxColumn Header="Seasonal" Binding="{Binding IsSeasonal, Mode=OneWay}"/>
+                            <DataGridTextColumn Header="Dungeon zone info" Binding="{Binding DungeonZoneInfo}"/>
+                            <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding Sigils.Count}"
+                               Text="Double-click the Sigils tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+            <TabItem Header="Uniques">
+                <i:Interaction.Triggers>
+                    <i:EventTrigger EventName="PreviewMouseDoubleClick">
+                        <i:InvokeCommandAction Command="{Binding UniquesClickedCommand}"/>
+                    </i:EventTrigger>
+                </i:Interaction.Triggers>
+
+                <Grid>
+                    <DataGrid ItemsSource="{Binding Uniques}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              SelectionMode="Single">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="SNO ID" Binding="{Binding IdSno}" Width="100"/>
+                            <DataGridTextColumn Header="Id name" Binding="{Binding IdName}" Width="100"/>
+                            <DataGridTextColumn Header="Item id name" Binding="{Binding IdNameItem}" Width="100"/>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}"/>
+                            <DataGridTextColumn Header="Magic type" Binding="{Binding MagicType}"/>
+                            <DataGridTextColumn Header="Classes" Binding="{Binding AllowedForPlayerClass}"/>
+                            <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="*">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="TextWrapping" Value="Wrap"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Style="{StaticResource EmptyHintStyle}"
+                               Tag="{Binding Uniques.Count}"
+                               Text="Double-click the Uniques tab header to generate the table content."/>
+                </Grid>
+
+            </TabItem>
+
+
+        </TabControl>            
+    </Grid>
+</UserControl>

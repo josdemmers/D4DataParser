@@ -1,17 +1,25 @@
 ﻿using D4DataParser.Entities;
-using D4DataParser.Entities.D4Data;
+using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
+using D4DataParser.Interfaces;
+using D4DataParser.Messages;
+using D4DataParser.ViewModels.Entities;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 
 namespace D4DataParser.Parsers
 {
     public class ParagonParser
     {
-        private string _d4dataPath = string.Empty;
-        private string _language = string.Empty;
-        private List<string> _languages = new List<string>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
+
+        private string _languageId = string.Empty;
         private Dictionary<string, List<ParagonBoardInfo>> _paragonBoardInfo = new Dictionary<string, List<ParagonBoardInfo>>();
         private Dictionary<string, List<ParagonGlyphInfo>> _paragonGlyphInfo = new Dictionary<string, List<ParagonGlyphInfo>>();
 
@@ -19,10 +27,10 @@ namespace D4DataParser.Parsers
 
         #region Constructors
 
-        public ParagonParser()
+        public ParagonParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -37,7 +45,7 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
 
         #endregion
 
@@ -51,62 +59,50 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var elapsedMs = watch.ElapsedMilliseconds;
 
-            // Reset
-            _paragonBoardInfo.Clear();
-            _paragonGlyphInfo.Clear();
-
-            foreach (var language in _languages)
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
             {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
+                if (language.IsEnabled)
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    ParseByLanguage(language);
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
+                    {
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})", false);
+                        ParseByLanguage(language.Id);
+                        SaveParagonBoards(language.Id);
+                        SaveParagonGlyphs(language.Id);
+                    }
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
                 }
             }
+
+            watch.Stop();
+            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            var elapsedMs = watch.ElapsedMilliseconds;
-
-            _language = language;
+            _languageId = languageId;
 
             // ParagonBoardInfo
             var paragonBoardInfoList = new List<ParagonBoardInfo>();
-            _paragonBoardInfo[language] = paragonBoardInfoList;
+            _paragonBoardInfo[languageId] = paragonBoardInfoList;
 
-            string directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
+            string directory = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\";
             var fileEntries = Directory.EnumerateFiles(directory).Where(filePath => Path.GetFileNameWithoutExtension(filePath).StartsWith("ParagonBoard_Paragon_", StringComparison.OrdinalIgnoreCase));
             foreach (var fileEntry in fileEntries)
             {
@@ -116,20 +112,18 @@ namespace D4DataParser.Parsers
                 if (localisation != null)
                 {
                     ParagonBoardInfo paragonBoardInfo = new ParagonBoardInfo();
-                    paragonBoardInfo.IdName = localisation.__fileName__.Split("/")[3]
+                    paragonBoardInfo.IdName = localisation.FileName.Split("/")[3]
                         .Replace("ParagonBoard_", string.Empty, StringComparison.OrdinalIgnoreCase)
                         .Replace(".stl", string.Empty, StringComparison.OrdinalIgnoreCase);
-                    var localisationName = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase));
-                    paragonBoardInfo.Name = localisationName?.szText ?? string.Empty;
+                    var localisationName = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("Name", StringComparison.OrdinalIgnoreCase));
+                    paragonBoardInfo.Name = localisationName?.SzText ?? string.Empty;
                     paragonBoardInfoList.Add(paragonBoardInfo);
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (ParagonBoardInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // ParagonGlyphInfo
             var paragonGlyphInfoList = new List<ParagonGlyphInfo>();
-            _paragonGlyphInfo[language] = paragonGlyphInfoList;
+            _paragonGlyphInfo[languageId] = paragonGlyphInfoList;
 
             fileEntries = Directory.EnumerateFiles(directory).Where(filePath => Path.GetFileNameWithoutExtension(filePath).StartsWith("ParagonGlyph_", StringComparison.OrdinalIgnoreCase));
             foreach (var fileEntry in fileEntries)
@@ -140,48 +134,51 @@ namespace D4DataParser.Parsers
                 if (localisation != null)
                 {
                     ParagonGlyphInfo paragonGlyphInfo = new ParagonGlyphInfo();
-                    paragonGlyphInfo.IdName = localisation.__fileName__.Split("/")[3]
+                    paragonGlyphInfo.IdName = localisation.FileName.Split("/")[3]
                         .Replace("ParagonGlyph_", string.Empty, StringComparison.OrdinalIgnoreCase)
                         .Replace(".stl", string.Empty, StringComparison.OrdinalIgnoreCase);
-                    var localisationName = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase));
-                    paragonGlyphInfo.Name = localisationName?.szText ?? string.Empty;
+                    var localisationName = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("Name", StringComparison.OrdinalIgnoreCase));
+                    paragonGlyphInfo.Name = localisationName?.SzText ?? string.Empty;
                     paragonGlyphInfoList.Add(paragonGlyphInfo);
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (ParagonGlyphInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            SaveParagonBoards(language);
-            SaveParagonGlyphs(language);
-
-            watch.Stop();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Total): {watch.ElapsedMilliseconds}");
         }
 
-        private void SaveParagonBoards(string language)
+        public List<ParagonBoardInfo> GetParagonBoards(string languageId)
         {
-            string fileName = $"Data/ParagonBoards.{language}.json";
+            return _paragonBoardInfo[languageId];
+        }
+
+        public List<ParagonGlyphInfo> GetParagonGlyphs(string languageId)
+        {
+            return _paragonGlyphInfo[languageId];
+        }
+
+        private void SaveParagonBoards(string languageId)
+        {
+            string fileName = $"Data/ParagonBoards.{languageId}.json";
             string path = Path.GetDirectoryName(fileName) ?? string.Empty;
             Directory.CreateDirectory(path);
 
             using FileStream stream = File.Create(fileName);
             var options = new JsonSerializerOptions { WriteIndented = true };
             options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
-            JsonSerializer.Serialize(stream, _paragonBoardInfo[language], options);
+            JsonSerializer.Serialize(stream, _paragonBoardInfo[languageId], options);
         }
 
-        private void SaveParagonGlyphs(string language)
+        private void SaveParagonGlyphs(string languageId)
         {
-            string fileName = $"Data/ParagonGlyphs.{language}.json";
+            string fileName = $"Data/ParagonGlyphs.{languageId}.json";
             string path = Path.GetDirectoryName(fileName) ?? string.Empty;
             Directory.CreateDirectory(path);
 
             using FileStream stream = File.Create(fileName);
             var options = new JsonSerializerOptions { WriteIndented = true };
             options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
-            JsonSerializer.Serialize(stream, _paragonGlyphInfo[language], options);
+            JsonSerializer.Serialize(stream, _paragonGlyphInfo[languageId], options);
         }
 
         #endregion
+
     }
 }

@@ -1,0 +1,72 @@
+[
+  {
+    "Id": "deDE",
+    "Name": "German",
+    "IsEnabled": true
+  },
+  {
+    "Id": "enUS",
+    "Name": "English",
+    "IsEnabled": true
+  },
+  {
+    "Id": "esES",
+    "Name": "Spanish (EU)",
+    "IsEnabled": true
+  },
+  {
+    "Id": "esMX",
+    "Name": "Spanish (LA)",
+    "IsEnabled": true
+  },
+  {
+    "Id": "frFR",
+    "Name": "French",
+    "IsEnabled": true
+  },
+  {
+    "Id": "itIT",
+    "Name": "Italian",
+    "IsEnabled": true
+  },
+  {
+    "Id": "jaJP",
+    "Name": "Japanese",
+    "IsEnabled": true
+  },
+  {
+    "Id": "koKR",
+    "Name": "Korean",
+    "IsEnabled": true
+  },
+  {
+    "Id": "plPL",
+    "Name": "Polish",
+    "IsEnabled": true
+  },
+  {
+    "Id": "ptBR",
+    "Name": "Portuguese",
+    "IsEnabled": true
+  },
+  {
+    "Id": "ruRU",
+    "Name": "Russian",
+    "IsEnabled": true
+  },
+  {
+    "Id": "trTR",
+    "Name": "Turkish",
+    "IsEnabled": true
+  },
+  {
+    "Id": "zhCN",
+    "Name": "Chinese (Simplified)",
+    "IsEnabled": true
+  },
+  {
+    "Id": "zhTW",
+    "Name": "Chinese (Traditional)",
+    "IsEnabled": true
+  }
+]

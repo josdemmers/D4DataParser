@@ -1,40 +1,41 @@
-﻿using D4DataParser.Entities.D4Data;
-using D4DataParser.Entities;
+﻿using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
 using D4DataParser.Helpers;
+using D4DataParser.Interfaces;
+using D4DataParser.Messages;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
-using D4DataParser.Mappings;
+using System.Xml;
 
 namespace D4DataParser.Parsers
 {
     public class AspectParser
     {
-        private string _d4dataPath = string.Empty;
-        private string _language = string.Empty;
-        private List<string> _languages = new List<string>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
+
         private Dictionary<string, List<AspectInfo>> _aspectInfoDictionary = new Dictionary<string, List<AspectInfo>>();
+        private string _languageId = string.Empty;
 
         // D4Data repo data
-        private Dictionary<int, string> _affixDictionary = new Dictionary<int, string>();
-        private Dictionary<int, string> _aspectDictionary = new Dictionary<int, string>();
+        private Dictionary<long, string> _affixDictionary = new Dictionary<long, string>();
+        private Dictionary<long, string> _aspectDictionary = new Dictionary<long, string>();
         private List<AffixMeta> _affixMetaJsonList = new List<AffixMeta>();
         private List<AspectMeta> _aspectMetaJsonList = new List<AspectMeta>();
-        private List<TrackedRewardMeta> _trackedRewardCodexMetaJsonList = new List<TrackedRewardMeta>();
 
         // Start of Constructors region
 
         #region Constructors
 
-        public AspectParser()
+        public AspectParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -49,7 +50,7 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
 
         #endregion
 
@@ -63,86 +64,55 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var elapsedMs = watch.ElapsedMilliseconds;
 
-            // Reset
-            _affixDictionary.Clear();
-            _affixMetaJsonList.Clear();
-            _aspectDictionary.Clear();
-            _aspectInfoDictionary.Clear();
-            _aspectMetaJsonList.Clear();
-            _trackedRewardCodexMetaJsonList.Clear();
+            // Register the parser converters
+            var options = new JsonSerializerOptions();
+            options.Converters.Add(new BoolConverter());
+            options.Converters.Add(new UIntConverter());
 
             // Parse CoreTOC.dat.json -- Affixes
-            string coreTOCPath = $"{_d4dataPath}json\\base\\CoreTOC.dat.json";
-            int affixIndex = 104;
+            string coreTOCPath = $"{GameDataJsonPath}\\base\\CoreTOC.dat.json";
+            int coreTocGroupIndex = 104;
             var jsonAsText = File.ReadAllText(coreTOCPath);
-            var coreTOCDictionary = System.Text.Json.JsonSerializer.Deserialize<Dictionary<int, Dictionary<int, string>>>(jsonAsText) ?? new Dictionary<int, Dictionary<int, string>>();
-            _affixDictionary = coreTOCDictionary.ContainsKey(affixIndex) ? coreTOCDictionary[affixIndex] : new Dictionary<int, string>();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (CoreTOC.dat.json - Affixes): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            var coreTocDictionary =
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ??
+                new Dictionary<long, Dictionary<long, string>>();
+            _affixDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex)
+                ? coreTocDictionary[coreTocGroupIndex]
+                : new Dictionary<long, string>();
 
             // Parse CoreTOC.dat.json -- Aspects
-            int aspectIndex = 128;
-            _aspectDictionary = coreTOCDictionary.ContainsKey(aspectIndex) ? coreTOCDictionary[aspectIndex] : new Dictionary<int, string>();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (CoreTOC.dat.json - Aspects): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            coreTocGroupIndex = 128;
+            jsonAsText = File.ReadAllText(coreTOCPath);
+            coreTocDictionary =
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ??
+                new Dictionary<long, Dictionary<long, string>>();
+            _aspectDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex)
+                ? coreTocDictionary[coreTocGroupIndex]
+                : new Dictionary<long, string>();
 
-            // Parse .\d4data\json\base\meta\Affix\
+            // Parse .\base\meta\Affix\
             _affixMetaJsonList = new List<AffixMeta>();
-            var directory = $"{Path.GetDirectoryName(coreTOCPath)}\\meta\\Affix\\";
+            string directory = $"{GameDataJsonPath}\\base\\meta\\Affix\\";
             if (Directory.Exists(directory))
             {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 foreach (string fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var affixMetaJson = JsonSerializer.Deserialize<AffixMeta>(stream, options) ?? new AffixMeta();
-                            _affixMetaJsonList.Add(affixMetaJson);
-                        }
+                        var affixMetaJson = JsonSerializer.Deserialize<AffixMeta>(stream, options) ?? new AffixMeta();
+                        _affixMetaJsonList.Add(affixMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Affix folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            // Parse .\d4data\json\base\meta\Aspect\
+            // Parse .\base\meta\Aspect\
             _aspectMetaJsonList = new List<AspectMeta>();
             directory = $"{Path.GetDirectoryName(coreTOCPath)}\\meta\\Aspect\\";
             if (Directory.Exists(directory))
@@ -153,104 +123,67 @@ namespace D4DataParser.Parsers
                     Path.GetFileName(file).StartsWith("Asp_S05_BSK_", StringComparison.OrdinalIgnoreCase));
                 foreach (string fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var aspectMetaJson = JsonSerializer.Deserialize<AspectMeta>(stream, options) ?? new AspectMeta();
-                            _aspectMetaJsonList.Add(aspectMetaJson);
-                        }
+                        var aspectMetaJson =
+                            JsonSerializer.Deserialize<AspectMeta>(stream, options) ?? new AspectMeta();
+                        _aspectMetaJsonList.Add(aspectMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Aspect folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            // Parse .\d4data\json\base\meta\TrackedReward\
-            _trackedRewardCodexMetaJsonList = new List<TrackedRewardMeta>();
-            directory = $"{Path.GetDirectoryName(coreTOCPath)}\\meta\\TrackedReward\\";
-            if (Directory.Exists(directory))
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
             {
-                // Codex
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => Path.GetFileName(file).StartsWith("TR_ASP_", StringComparison.OrdinalIgnoreCase));
-                foreach (string fileName in fileEntries)
+                if (language.IsEnabled)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var trackedRewardMetaJson = JsonSerializer.Deserialize<TrackedRewardMeta>(stream, options) ?? new TrackedRewardMeta();
-                            _trackedRewardCodexMetaJsonList.Add(trackedRewardMetaJson);
-                        }
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})",
+                            false);
+                        ParseByLanguage(language.Id);
                     }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (TrackedReward folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            foreach (var language in _languages)
-            {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
-                {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    ParseByLanguage(language);
-                    ValidateAspects(language);
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
                 }
             }
+
+            watch.Stop();
+            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            var elapsedMs = watch.ElapsedMilliseconds;
+            _languageId = languageId;
 
-            _language = language;
-
-            // Initialise AspectInfo
             var aspectInfoList = new List<AspectInfo>();
-            _aspectInfoDictionary[language] = aspectInfoList;
+            _aspectInfoDictionary[languageId] = aspectInfoList;
             foreach (var aspectEntry in _aspectDictionary)
             {
-                var aspectMeta = _aspectMetaJsonList.FirstOrDefault(aspect => aspect.__snoID__ == aspectEntry.Key);
+                var aspectMeta = _aspectMetaJsonList.FirstOrDefault(aspect => aspect.SnoId == aspectEntry.Key);
                 if (aspectMeta != null)
                 {
                     aspectInfoList.Add(new AspectInfo
                     {
-                        IdSno = aspectMeta.snoAffix.__raw__.ToString(),
-                        IdName = aspectMeta.snoAffix.name,
-                        IsCodex = true
+                        IdSno = aspectMeta.SnoAffix.Raw.ToString(),
+                        IdName = aspectMeta.SnoAffix.Name,
                     });
                 }
                 else
                 {
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Missing aspect meta. ({aspectEntry.Key}) {aspectEntry.Value}");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Missing aspect meta. ({aspectEntry.Key}) {aspectEntry.Value}", false);
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Current aspect count: {aspectInfoList.Count}");
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Initialise AspectInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Cleanup aspects
             // - Disabled aspects
@@ -263,13 +196,9 @@ namespace D4DataParser.Parsers
 
             // Cleanup aspects
             // - Old aspects (With same name but different description)
-
             // Note: Filter logic x2 does not work for all cases.
             //       For example: Aspect of Vocalized Empowerment: legendary_​barb_​007
-            //                    Raid Leader's Aspect: legendary_​barb_​007_​x2            
-            //var idNameSet = new HashSet<string>(aspectInfoList.Select(aspect => aspect.IdName), StringComparer.OrdinalIgnoreCase);
-            //aspectInfoList.RemoveAll(aspect => idNameSet.Contains(aspect.IdName + "_x2"));
-
+            //                    Raid Leader's Aspect: legendary_​barb_​007_​x2
             aspectInfoList.RemoveAll(aspect => aspect.IdName.Equals("legendary_barb_006", StringComparison.OrdinalIgnoreCase)); // Battle-Mad --- legendary_barb_058_x2
             aspectInfoList.RemoveAll(aspect => aspect.IdName.Equals("legendary_barb_055", StringComparison.OrdinalIgnoreCase)); // Steadfast Berserker's --- legendary_barb_055_x2
             aspectInfoList.RemoveAll(aspect => aspect.IdName.Equals("legendary_barb_104", StringComparison.OrdinalIgnoreCase)); // Earthstriker's aspect from v0.8.0.39319
@@ -324,7 +253,8 @@ namespace D4DataParser.Parsers
             aspectInfoList.RemoveAll(aspect => aspect.IdName.Equals("x1_legendary_rogue_129", StringComparison.OrdinalIgnoreCase)); // of Poisonous Clouds aspect from v2.0.1.57456 --- legendary_rogue_129_x2
             aspectInfoList.RemoveAll(aspect => aspect.IdName.Equals("x1_legendary_sorc_141", StringComparison.OrdinalIgnoreCase)); // of Elemental Constellation --- x1_legendary_sorc_141_x2
 
-            // TODO: Bugged aspects?
+            // Cleanup aspects
+            // - Bugged aspects?
             // legendary_rogue_100 (High Velocity) previous (of Branching Volleys)
             // legendary_rogue_129 (High Velocity)
             aspectInfoList.RemoveAll(aspect => aspect.IdName.Equals("legendary_rogue_100", StringComparison.OrdinalIgnoreCase));
@@ -334,16 +264,15 @@ namespace D4DataParser.Parsers
             // - Allowed item labels
             // - MagicType (affix, aspect)
             // - Localisation data
-            // - Seasonal
             foreach (var aspect in aspectInfoList)
             {
                 Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Processing ({aspect.IdSno}) {aspect.IdName}");
 
-                var affixMeta = _affixMetaJsonList.FirstOrDefault(a => a.__snoID__.ToString().Equals(aspect.IdSno));
+                var affixMeta = _affixMetaJsonList.FirstOrDefault(a => a.SnoId.ToString().Equals(aspect.IdSno));
 
-                List<int> allowedForPlayerClass = affixMeta.fAllowedForPlayerClass ?? new List<int>();
-                List<int> allowedItemLabels = affixMeta.arAllowedItemLabels ?? new List<int>();
-                int magicType = affixMeta.eMagicType;
+                List<int> allowedForPlayerClass = affixMeta.AllowedForPlayerClass ?? new List<int>();
+                List<int> allowedItemLabels = affixMeta.ArAllowedItemLabels ?? new List<int>();
+                int magicType = affixMeta.EMagicType;
 
                 aspect.AllowedForPlayerClass = allowedForPlayerClass;
                 aspect.AllowedItemLabels = allowedItemLabels;
@@ -351,13 +280,13 @@ namespace D4DataParser.Parsers
                 aspect.MagicType = magicType;
 
                 // Find localisation data
-                string directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-                string fileName = affixMeta.__fileName__;
+                string directory = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\";
+                string fileName = affixMeta.FileName;
                 string fileNameLocalisation = $"{directory}Affix_{Path.GetFileNameWithoutExtension(fileName)}.stl.json";
                 if (!File.Exists(fileNameLocalisation))
                 {
-                    // TODO: - RELEASE - Check log for missing localisation files
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. Missing localisation file: {fileNameLocalisation}");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. Missing localisation file: {fileNameLocalisation}", false);
                     continue;
                 }
 
@@ -365,32 +294,25 @@ namespace D4DataParser.Parsers
                 var localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
                 if (localisation != null)
                 {
-                    var aspectInfo = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("name", StringComparison.OrdinalIgnoreCase));
+                    var aspectInfo = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("name", StringComparison.OrdinalIgnoreCase));
                     if (aspectInfo != null)
                     {
                         // Remove variants (no idea where to get the correct form, so using the first one for now)
-                        aspect.Name = aspectInfo.szText.Contains("]") ? aspectInfo.szText.Split(new char[] { '[', ']' }, StringSplitOptions.RemoveEmptyEntries)[1] : aspectInfo.szText;
+                        aspect.Name = ParserHelpers.GetGenderTextFirst(aspectInfo.SzText);
                     }
-                    aspectInfo = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("desc", StringComparison.OrdinalIgnoreCase));
+                    aspectInfo = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("desc", StringComparison.OrdinalIgnoreCase));
                     if (aspectInfo != null)
                     {
-                        aspect.Localisation = aspectInfo.szText;
-                        aspect.Description = aspectInfo.szText;
+                        aspect.Localisation = aspectInfo.SzText;
+                        aspect.Description = aspectInfo.SzText;
+
+                        aspect.Description = ParserHelpers.RemoveTextStyling(aspect.Description);
+                        aspect.Description = ParserHelpers.ReplaceNumericPlaceholders(aspect.Description);
+                        aspect.Description = ParserHelpers.ApplyStringPlaceholderMappings(aspect.Description);
+                        aspect.DescriptionClean = ParserHelpers.CleanupDescription(aspect.Description);
                     }
                 }
-
-                // Find seasonal data
-                //aspect.IsSeasonal = false;
-
-                // Find dungeon data
-                aspect.Dungeon = GetAspectDungeon(aspect);
             }
-
-            // Replace numeric value placeholders
-            ReplacePlaceholders(language);
-
-            // Add a cleaned up description for fuzzy searches.
-            SetCleanDescription(language);
 
             // Sort
             aspectInfoList.Sort((x, y) =>
@@ -429,16 +351,26 @@ namespace D4DataParser.Parsers
                 aspectInfo.IdName = string.Join(";", aspectInfo.IdNameList);
             }
 
-            SaveAspects(language);
-
-            watch.Stop();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Total): {watch.ElapsedMilliseconds}");
+            SaveAspects(languageId);
+            ValidateAspects(languageId);
         }
 
-        private void SaveAspects(string language)
+        private string GetAspectCategory(AffixMeta affixMeta)
+        {
+            var arAffixSkillTags = affixMeta.ArAffixSkillTags;
+            var arAffixSkillTag = arAffixSkillTags.FirstOrDefault(c => c != null && c.Name.Contains("FILTER_Legendary_"));
+            return arAffixSkillTag?.Name ?? string.Empty;
+        }
+
+        public List<AspectInfo> GetAspects(string languageId)
+        {
+            return _aspectInfoDictionary[languageId];
+        }
+
+        private void SaveAspects(string languageId)
         {
             // Create export list without any duplicates
-            var aspectInfoList = _aspectInfoDictionary[language];
+            var aspectInfoList = _aspectInfoDictionary[languageId];
             var aspectInfoListExport = new List<AspectInfo>();
             foreach (var aspectInfo in aspectInfoList)
             {
@@ -447,12 +379,12 @@ namespace D4DataParser.Parsers
                 // Skip inactive aspects                
                 if (aspectInfo.Name.Contains("(DNS)", StringComparison.OrdinalIgnoreCase)) continue;
                 if (aspectInfo.Name.Contains("（DNS）", StringComparison.OrdinalIgnoreCase)) continue; // Variant of jaJP, zhCN
-                if (aspectInfo.Name.Contains("(PH)", StringComparison.OrdinalIgnoreCase)) continue;                
+                if (aspectInfo.Name.Contains("(PH)", StringComparison.OrdinalIgnoreCase)) continue;
 
                 aspectInfoListExport.Add(aspectInfo);
             }
 
-            string fileName = $"Data/Aspects.{language}.json";
+            string fileName = $"Data/Aspects.{languageId}.json";
             string path = Path.GetDirectoryName(fileName) ?? string.Empty;
             Directory.CreateDirectory(path);
 
@@ -462,127 +394,22 @@ namespace D4DataParser.Parsers
             JsonSerializer.Serialize(stream, aspectInfoListExport, options);
         }
 
-        private void ValidateAspects(string language)
+        private void ValidateAspects(string languageId)
         {
-            var aspectInfoList = _aspectInfoDictionary[language];
-
-            //var duplicates = aspectInfoList.GroupBy(a => a.Description).Where(a => a.Count() > 1);
-            //if (duplicates.Any())
-            //{
-            //    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Duplicates found!");
-
-            //    foreach (var group in duplicates)
-            //    {
-            //        Console.WriteLine("Key: {0}", group.Key);
-            //        foreach (var affixInfo in group)
-            //        {
-            //            Debug.WriteLine($"{affixInfo.IdName}: {affixInfo.Description}");
-            //        }
-            //    }
-            //}
-
-            var duplicates = aspectInfoList.GroupBy(a => a.Name).Where(a => a.Count() > 1);
-            //var duplicates = aspectInfoList.GroupBy(a => a.Name).Where(g => g.Select(x => x.DescriptionClean).Distinct().Count() > 1);
-            if (duplicates.Any())
+            var aspectInfoList = _aspectInfoDictionary[languageId];
+            foreach (var aspectInfo in aspectInfoList)
             {
-                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Duplicates found!");
-
-                foreach (var group in duplicates)
+                if (aspectInfo.Description.Contains("{") || aspectInfo.Description.Contains("}") ||
+                    aspectInfo.Description.Contains("[") || aspectInfo.Description.Contains("]") ||
+                    aspectInfo.Description.Contains("|4"))
                 {
-                    Console.WriteLine("Key: {0}", group.Key);
-                    foreach (var affixInfo in group)
-                    {
-                        Debug.WriteLine($"{affixInfo.Name}: {affixInfo.IdName} --- {affixInfo.Description}");
-                    }
+                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {aspectInfo.IdName}: missed formatting.");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: {aspectInfo.IdName}: missed formatting.", false);
                 }
             }
         }
 
-        private string GetAspectCategory(AffixMeta affixMeta)
-        {
-            var arAffixSkillTags = affixMeta.arAffixSkillTags;
-            var arAffixSkillTag = arAffixSkillTags.FirstOrDefault(c => c != null && c.name.Contains("FILTER_Legendary_"));
-            return arAffixSkillTag?.name ?? string.Empty;
-        }
-
-        private string GetAspectDungeon(AspectInfo aspectInfo)
-        {
-            string aspectDungeon = string.Empty;
-
-            var trackedReward = _trackedRewardCodexMetaJsonList.FirstOrDefault(c => c.snoAspect.name.EndsWith(aspectInfo.IdName, StringComparison.OrdinalIgnoreCase));
-            if (trackedReward == null) return string.Empty;
-
-            string dungeon = Path.GetFileNameWithoutExtension(trackedReward.__fileName__);
-            string fileName = $"World_DGN_{dungeon.Replace("TR_ASP_", string.Empty)}.stl.json";
-
-            // Find localisation data
-            string directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            string filePath = $"{directory}{fileName}";
-            // Fix Blizzard bugs
-            filePath = filePath.Replace("ImmortalEmmanation", "ImmortalEmanation");
-
-            if (File.Exists(filePath))
-            {
-                var jsonAsText = File.ReadAllText(filePath);
-                var localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
-                if (localisation != null)
-                {
-                    var name = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("name", StringComparison.OrdinalIgnoreCase));
-                    if (name != null)
-                    {
-                        aspectDungeon = name.szText;
-                    }
-                }
-            }
-
-            return aspectDungeon;
-        }
-
-        private void SetCleanDescription(string language)
-        {
-            var aspectInfoList = _aspectInfoDictionary[language];
-
-            foreach (var aspect in aspectInfoList)
-            {
-                aspect.DescriptionClean = aspect.Description.Replace("+", string.Empty);
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("#", string.Empty);
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("%", string.Empty);
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("\r\n", " ");
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("  ", " ");
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace(" .", ".");
-                aspect.DescriptionClean = aspect.DescriptionClean.Trim();
-            }
-        }
-
-        private void ReplacePlaceholders(string language)
-        {
-            var aspectInfoList = _aspectInfoDictionary[language];
-
-            foreach (var aspect in aspectInfoList)
-            {
-                // Note: https://regex101.com/
-
-                //string pattern = @"\[(.*?%+?.*?)\]";
-                //aspect.Description = Regex.Replace(aspect.Description, pattern, "#%");
-
-                //pattern = @"\[(.*?)\]";
-                //aspect.Description = Regex.Replace(aspect.Description, pattern, "#");
-
-                string pattern = @"\[([^%]+?)\]";
-                aspect.Description = Regex.Replace(aspect.Description, pattern, "#");
-
-                pattern = @"\[(.+?)\]";
-                aspect.Description = Regex.Replace(aspect.Description, pattern, "#%");
-
-                pattern = @"{(.*?)}";
-                aspect.Description = Regex.Replace(aspect.Description, pattern, string.Empty);
-
-                foreach (var placeholder in StringPlaceholderMappings.StringPlaceholder)
-                {
-                    aspect.Description = aspect.Description.Replace(placeholder.Key, placeholder.Value);
-                }
-            }
-        }
         #endregion
+
     }
 }

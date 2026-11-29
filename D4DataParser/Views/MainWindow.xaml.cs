@@ -1,4 +1,5 @@
-﻿using System.Text;
+﻿using System.ComponentModel;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -14,11 +15,22 @@ namespace D4DataParser.Views
     /// <summary>
     /// Interaction logic for MainWindow.xaml
     /// </summary>
-    public partial class MainWindow : Window
+    public partial class MainWindow
     {
         public MainWindow()
         {
+            // Only set DataContext when not in Design-mode
+            if (!DesignerProperties.GetIsInDesignMode(this))
+            {
+                //DataContext = App.Current.Services.GetRequiredService<MainWindowViewModel>();
+            }
+
             InitializeComponent();
+        }
+
+        private void HamburgerMenuControl_ItemInvoked(object sender, MahApps.Metro.Controls.HamburgerMenuItemInvokedEventArgs args)
+        {
+            this.HamburgerMenuControl.Content = args.InvokedItem;
         }
     }
 }

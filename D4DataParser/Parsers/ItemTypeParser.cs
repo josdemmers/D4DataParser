@@ -1,34 +1,58 @@
 ﻿using D4DataParser.Constants;
 using D4DataParser.Entities;
-using D4DataParser.Entities.D4Data;
+using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
+using D4DataParser.Helpers;
+using D4DataParser.Interfaces;
+using D4DataParser.Mappings;
+using D4DataParser.ViewModels.Entities;
+using Microsoft.VisualBasic;
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Tasks;
-using System.Windows;
-using System.Xml.Linq;
+using D4DataParser.Messages;
 
 namespace D4DataParser.Parsers
 {
     public class ItemTypeParser
     {
-        private string _d4dataPath = string.Empty;
-        private List<string> _languages = new List<string>();
-        private List<ItemTypeInfo> _itemTypeInfoList = new List<ItemTypeInfo>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
+
+        // Languages that put the item type before the quality and rarity text ("Yelmo legendario"), all the other
+        // languages put it after ("Legendary Helm"). Taken from the ItemType label in ModalTradeItem.stl.json, the
+        // game data has no format for it.
+        private static readonly HashSet<string> ItemTypeFirstLanguageIds =
+            new(StringComparer.OrdinalIgnoreCase) { "esES", "esMX", "frFR", "itIT", "ptBR" };
+
+        // Languages that write the item name without spaces between the parts ("レジェンダリー兜", "传奇盔").
+        private static readonly HashSet<string> NoSpaceLanguageIds =
+            new(StringComparer.OrdinalIgnoreCase) { "jaJP", "zhCN", "zhHM", "zhTW" };
+
+        private Dictionary<string, List<ItemTypeInfo>> _itemTypeInfoDictionary = [];
+        // String format for the quality rarity info.
+        private string _formatString = string.Empty;
+        private Localisation _itemQuality = new();
+        private string _languageId = string.Empty;
+        private List<ArString> _qualities = [];
+        private List<ArString> _rarities = [];
+
+        // D4Data repo data
+        private List<ItemTypeDetails> _itemTypeDetailsList = [];
 
         // Start of Constructors region
 
         #region Constructors
 
-        public ItemTypeParser()
+        public ItemTypeParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -43,7 +67,9 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
+
+        public List<ItemTypeDetails> ItemTypes { get => _itemTypeDetailsList; set => _itemTypeDetailsList = value; }
 
         #endregion
 
@@ -57,42 +83,73 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var elapsedMs = watch.ElapsedMilliseconds;
 
-            foreach (var language in _languages)
+            // First parse files that are not language specific.
+            // Parse .\base\meta\ItemType\
+            _itemTypeDetailsList.Clear();
+
+            // The StringList folders of the enabled languages, used to check if a localisation file exists.
+            var localisationDirectories = _languageManager.Languages
+                .Where(l => l.IsEnabled)
+                .Select(l => $"{GameDataJsonPath}\\{l.Id}_Text\\meta\\StringList\\")
+                .Where(Directory.Exists)
+                .ToList();
+
+            var directory = $"{GameDataJsonPath}\\base\\meta\\ItemType\\";
+            if (Directory.Exists(directory))
             {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                foreach (string fileName in fileEntries)
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    ParseByLanguage(language);
+                    using (FileStream stream = File.OpenRead(fileName))
+                    {
+                        // Register the converters
+                        var options = new JsonSerializerOptions();
+                        options.Converters.Add(new BoolConverter());
+                        options.Converters.Add(new UIntConverter());
+
+                        var itemTypeMetaJson = JsonSerializer.Deserialize<ItemTypeMeta>(stream, options) ?? new ItemTypeMeta();
+                        var itemTypeDetails = new ItemTypeDetails(itemTypeMetaJson);
+
+                        // Only set the localisation file name when it exists in an enabled language.
+                        string fileNameLocalisation = ItemTypeDetails.GetFileNameLocalisation(itemTypeMetaJson.FileName);
+                        if (localisationDirectories.Any(d => File.Exists(Path.Combine(d, fileNameLocalisation))))
+                        {
+                            itemTypeDetails.FileNameLocalisation = fileNameLocalisation;
+                        }
+
+                        _itemTypeDetailsList.Add(itemTypeDetails);
+                    }
+                }
+            }
+
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
+            {
+                if (language.IsEnabled)
+                {
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
+                    {
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})", false);
+                        ParseByLanguage(language.Id);
+                        SaveItemTypes(language.Id);
+                    }
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
                 }
             }
 
@@ -100,807 +157,389 @@ namespace D4DataParser.Parsers
             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            // Reset
-            _itemTypeInfoList.Clear();
+            _languageId = languageId;
 
-            // ItemQuality - ".\d4data\json\enUS_Text\meta\StringList\ItemQuality.stl.json"
-            var fileLocation = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemQuality.stl.json";
+            // Initialise ItemTypeInfo
+            var itemTypeInfoList = new List<ItemTypeInfo>();
+            _itemTypeInfoDictionary[languageId] = itemTypeInfoList;
+
+            // ItemQuality - ".\enUS_Text\meta\StringList\ItemQuality.stl.json"
+            var fileLocation = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\ItemQuality.stl.json";
             var jsonAsText = File.ReadAllText(fileLocation);
-            var localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+            _itemQuality = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // FormatString
+            _formatString = _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("FormatString", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
 
             // List quality
-            List<ArString> qualities = new List<ArString>
+            _qualities = new List<ArString>
             {
                 new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Ancestral", StringComparison.OrdinalIgnoreCase)) ?? new()
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemQualityConstants.Ancestral, StringComparison.OrdinalIgnoreCase)) ?? new()
             };
 
             // List rarerity
-            List<ArString> rarities = new List<ArString>
+            _rarities = new List<ArString>
             {
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Normal, StringComparison.OrdinalIgnoreCase)) ?? new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Magic, StringComparison.OrdinalIgnoreCase)) ?? new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Rare, StringComparison.OrdinalIgnoreCase)) ?? new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Legendary, StringComparison.OrdinalIgnoreCase)) ?? new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Unique, StringComparison.OrdinalIgnoreCase)) ?? new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Set, StringComparison.OrdinalIgnoreCase)) ?? new(),
-                localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals(ItemRarityConstants.Mythic, StringComparison.OrdinalIgnoreCase)) ?? new()
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Normal, StringComparison.OrdinalIgnoreCase)) ?? new(),
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Magic, StringComparison.OrdinalIgnoreCase)) ?? new(),
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Rare, StringComparison.OrdinalIgnoreCase)) ?? new(),
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Legendary, StringComparison.OrdinalIgnoreCase)) ?? new(),
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Unique, StringComparison.OrdinalIgnoreCase)) ?? new(),
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Set, StringComparison.OrdinalIgnoreCase)) ?? new(),
+                _itemQuality.ArStrings.FirstOrDefault(s => s.SzLabel.Equals(ItemRarityConstants.Mythic, StringComparison.OrdinalIgnoreCase)) ?? new()
             };
 
-            // Chaos localisation (Season 10)
-            ArString chaos = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Seasonal", StringComparison.OrdinalIgnoreCase)) ?? new();
-
-            // Bloodied localisation (Season 12)
-            ArString bloodied = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Bloodied", StringComparison.OrdinalIgnoreCase)) ?? new();
-
-            // Local function to combine ItemType with ItemQuality, ItemRarity.
-            void AddItemType(string type, string typeLoc)
+            foreach (var itemTypeDetails in _itemTypeDetailsList)
             {
-                string variant = string.Empty;
-                if (typeLoc.Contains("["))
+                if (itemTypeDetails.FileNameLocalisation.Length == 0)
                 {
-                    variant = typeLoc.Substring(0, typeLoc.IndexOf("]") + 1).ToLower();
+                    continue;
                 }
 
-                foreach (var quality in qualities)
+                // ".\enUS_Text\meta\StringList\ItemType_Amulet.stl.json"
+                var itemTypeFile = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\{itemTypeDetails.FileNameLocalisation}";
+                if (!File.Exists(itemTypeFile))
                 {
-                    foreach (var rarity in rarities)
+                    continue;
+                }
+
+                var itemTypeLocalisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(File.ReadAllText(itemTypeFile)) ?? new Localisation();
+                var name = itemTypeLocalisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                var barbarianArsenalOverrideName = itemTypeLocalisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    // Add the display name for the GUI, only the English localisation file is used.
+                    if (languageId.Equals("enUS"))
                     {
-                        if (rarity.szLabel.Equals("Set")) continue;
-
-                        // Extract variant from quality and rarity that matches with the current type.
-                        string qualityVariant = string.IsNullOrWhiteSpace(quality.szText) ? string.Empty : string.IsNullOrWhiteSpace(variant) ? quality.szText :
-                            quality.szText.Substring(quality.szText.IndexOf(variant) + variant.Length, (quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length) == -1 ? quality.szText.Length : quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length)) - (quality.szText.IndexOf(variant) + variant.Length));
-
-                        //string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                        //    rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                        // Use default rarity.szText when no alternative localisations available.
-                        string rarityVariant = rarity.szText;
-                        if (!string.IsNullOrWhiteSpace(variant) && rarity.szText.Contains(variant) && rarity.szText.Count(c => c == '[') > 1)
-                        {
-                            // Get the correct localisation
-                            rarityVariant = rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-                        }
-
-                        string name = $"{RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-                        if (language.Equals("trTR"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-                            }
-                        }
-                        else if(language.Equals("esES") || language.Equals("ptBR"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(qualityVariant)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("esMX") || language.Equals("frFR") || language.Equals("itIT"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("zhCN"))
-                        {
-                            // Note: No spaces
-                            name = $"{RemoveVariantIndicator(qualityVariant)}{RemoveVariantIndicator(rarityVariant)}{RemoveVariantIndicator(typeLoc)}".Trim();
-                        }
-
-                        // Skip duplicates
-                        if (_itemTypeInfoList.Any(t => t.Name.Equals(name))) continue;
-
-                        _itemTypeInfoList.Add(new ItemTypeInfo
-                        {
-                            Name = name,
-                            Rarerity = rarity.szLabel,
-                            Type = type,
-                        });
+                        itemTypeDetails.DisplayName = name;
                     }
                 }
 
-                // Season 10 - Chaos items
-                //AddChaosItemType(type, typeLoc);
-
-                // Season 12 - Bloodied items
-                //AddBloodiedItemType(type, typeLoc);
-            }
-
-            // Local function to combine ItemType Charms with ItemQuality, ItemRarity.
-            void AddItemTypeCharms(string type, string itemTypeLoc)
-            {
-                string variant = string.Empty;
-                if (itemTypeLoc.Contains("["))
+                // Create the ItemTypeInfo objects needed to generate the output files.
+                // 54: PlayerEquippable
+                if (itemTypeDetails.ItemLabels.Contains(54))
                 {
-                    variant = itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1);
+                    AddItemType(itemTypeInfoList, itemTypeDetails, name, barbarianArsenalOverrideName);
+                    AddItemTypeSeasonal16(itemTypeInfoList, itemTypeDetails, name, barbarianArsenalOverrideName);
                 }
 
-                foreach (var quality in qualities)
+                // 70, 71: Talisman Seal / Charm
+                if (itemTypeDetails.ItemLabels.Contains(70) ||
+                    itemTypeDetails.ItemLabels.Contains(71))
                 {
-                    foreach (var rarity in rarities)
-                    {
-                        if (!rarity.szLabel.Equals("Magic") &&
-                            !rarity.szLabel.Equals("Rare") &&
-                            !rarity.szLabel.Equals("Legendary") &&
-                            !rarity.szLabel.Equals("Unique") &&
-                            !rarity.szLabel.Equals("Set")) continue;
-
-                        // Extract variant from quality and rarity that matches with the current type.
-                        string qualityVariant = string.IsNullOrWhiteSpace(quality.szText) ? string.Empty : string.IsNullOrWhiteSpace(variant) ? quality.szText :
-                            quality.szText.Substring(quality.szText.IndexOf(variant) + variant.Length, (quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length) == -1 ? quality.szText.Length : quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length)) - (quality.szText.IndexOf(variant) + variant.Length));
-
-                        // Use default rarity.szText when no alternative localisations available.
-                        string rarityVariant = rarity.szText;
-                        if (!string.IsNullOrWhiteSpace(variant) && rarity.szText.Contains(variant) && rarity.szText.Count(c => c == '[') > 1)
-                        {
-                            // Get the correct localisation
-                            rarityVariant = rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-                        }
-
-                        string name = $"{RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                        if (language.Equals("trTR"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("esES") || language.Equals("ptBR"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(qualityVariant)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("esMX") || language.Equals("frFR") || language.Equals("itIT"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("zhCN"))
-                        {
-                            // Note: No spaces
-                            name = $"{RemoveVariantIndicator(qualityVariant)}{RemoveVariantIndicator(rarityVariant)}{RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                        }
-
-                        // Skip duplicates
-                        if (_itemTypeInfoList.Any(t => t.Name.Equals(name))) continue;
-
-                        _itemTypeInfoList.Add(new ItemTypeInfo
-                        {
-                            Name = name,
-                            Rarerity = rarity.szLabel,
-                            Type = type,
-                        });
-                    }
-                }
-            }
-
-            // Local function to combine ItemType Horadric Seal with ItemRarity
-            void AddItemTypeHoradricSeal(string type, string itemTypeLoc)
-            {
-                string variant = itemTypeLoc.Contains("[") ? itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1) : string.Empty;
-                foreach (var rarity in rarities)
-                {
-                    if (!rarity.szLabel.Equals("Magic") &&
-                        !rarity.szLabel.Equals("Rare") &&
-                        !rarity.szLabel.Equals("Legendary")) continue;
-
-                    // Extract variant from rarity that matches with the current type.
-                    string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                        rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                    string name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                    if (!string.IsNullOrWhiteSpace(rarityVariant) && (language.Equals("esES") || language.Equals("frFR")))
-                    {
-                        name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                    }
-
-                    _itemTypeInfoList.Add(new ItemTypeInfo
-                    {
-                        Name = name,
-                        Rarerity = rarity.szLabel,
-                        Type = type
-                    });
-                }
-            }
-
-            // Local function to combine ItemType Runes with ItemRarity
-            void AddItemTypeRunes(string type, string itemTypeLoc)
-            {
-                string variant = itemTypeLoc.Contains("[") ? itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1) : string.Empty;
-                foreach (var rarity in rarities)
-                {
-                    if (!rarity.szLabel.Equals("Magic") &&
-                        !rarity.szLabel.Equals("Rare") &&
-                        !rarity.szLabel.Equals("Legendary")) continue;
-
-                    // Extract variant from rarity that matches with the current type.
-                    string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                        rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                    string name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                    if (!string.IsNullOrWhiteSpace(rarityVariant) && (language.Equals("esES") || language.Equals("frFR")))
-                    {
-                        name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                    }
-
-                    _itemTypeInfoList.Add(new ItemTypeInfo
-                    {
-                        Name = name,
-                        Rarerity = rarity.szLabel,
-                        Type = type
-                    });
-                }
-            }
-
-            // Local function to combine ItemType with ItemQuality - Season 10 only.
-            void AddChaosItemType(string type, string typeLoc)
-            {
-                // Skip Chaos items when localisation is missing.
-                if (string.IsNullOrWhiteSpace(chaos.szText)) return;
-                string chaosLoc = chaos.szText;
-
-                string variant = string.Empty;
-                if (typeLoc.Contains("["))
-                {
-                    variant = typeLoc.Substring(0, typeLoc.IndexOf("]") + 1);
+                    AddItemTypeTalisman(itemTypeInfoList, itemTypeDetails, name);
                 }
 
-                // For uniques only
-                var rarity = rarities[4];
-
-                // Extract variant from rarity that matches with the current type.
-                string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                    rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                string name = $"{RemoveVariantIndicator(chaosLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-                if (language.Equals("esES") || language.Equals("ptBR") || language.Equals("esMX") || language.Equals("frFR") || language.Equals("itIT"))
+                // 41, 42: ConditionRune / EffectRune
+                if (itemTypeDetails.ItemLabels.Contains(41) ||
+                    itemTypeDetails.ItemLabels.Contains(42))
                 {
-                    name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(chaosLoc)}".Trim();
-                }
-                else if (language.Equals("zhCN"))
-                {
-                    // Note: No spaces
-                    name = $"{RemoveVariantIndicator(chaosLoc)}{RemoveVariantIndicator(rarityVariant)}{RemoveVariantIndicator(typeLoc)}".Trim();
+                    AddItemTypeRune(itemTypeInfoList, itemTypeDetails, name);
                 }
 
-                // Skip duplicates
-                if (_itemTypeInfoList.Any(t => t.Name.Equals(name))) return;
-
-                _itemTypeInfoList.Add(new ItemTypeInfo
+                // 38: DungeonKey
+                if (itemTypeDetails.ItemLabels.Contains(38))
                 {
-                    Name = name,
-                    Rarerity = rarity.szLabel,
-                    Type = type
-                });
-            }
-
-            // Local function to combine ItemType with ItemQuality - Season 12 only.
-            void AddBloodiedItemType(string type, string typeLoc)
-            {
-                // Skip Bloodied items when localisation is missing.
-                if (string.IsNullOrWhiteSpace(bloodied.szText)) return;
-                string bloodiedLoc = bloodied.szText;
-
-                string variant = string.Empty;
-                if (typeLoc.Contains("["))
-                {
-                    variant = typeLoc.Substring(0, typeLoc.IndexOf("]") + 1);
-                }
-
-                foreach (var quality in qualities)
-                {
-                    foreach (var rarity in rarities)
-                    {
-                        // Extract variant from quality and rarity that matches with the current type.
-                        string qualityVariant = string.IsNullOrWhiteSpace(quality.szText) ? string.Empty : string.IsNullOrWhiteSpace(variant) ? quality.szText :
-                        quality.szText.Substring(quality.szText.IndexOf(variant) + variant.Length, (quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length) == -1 ? quality.szText.Length : quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length)) - (quality.szText.IndexOf(variant) + variant.Length));
-
-                        string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                            rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                        string name = string.IsNullOrWhiteSpace(qualityVariant) ?
-                            $"{RemoveVariantIndicator(bloodiedLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim() :
-                            $"{RemoveVariantIndicator(bloodiedLoc)} {RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-
-                        if (language.Equals("trTR"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(bloodiedLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(bloodiedLoc)} {RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(typeLoc)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("esES") || language.Equals("ptBR"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(bloodiedLoc)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(bloodiedLoc)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("esMX") || language.Equals("frFR") || language.Equals("itIT"))
-                        {
-                            if (string.IsNullOrWhiteSpace(qualityVariant))
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(bloodiedLoc)}".Trim();
-                            }
-                            else
-                            {
-                                name = $"{RemoveVariantIndicator(typeLoc)} {RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(bloodiedLoc)}".Trim();
-                            }
-                        }
-                        else if (language.Equals("zhCN"))
-                        {
-                            // Note: No spaces
-                            name = $"{RemoveVariantIndicator(bloodiedLoc)}{RemoveVariantIndicator(qualityVariant)}{RemoveVariantIndicator(rarityVariant)}{RemoveVariantIndicator(typeLoc)}".Trim();
-                        }
-
-                        // Skip duplicates
-                        if (_itemTypeInfoList.Any(t => t.Name.Equals(name))) continue;
-
-                        _itemTypeInfoList.Add(new ItemTypeInfo
-                        {
-                            Name = name,
-                            Rarerity = rarity.szLabel,
-                            Type = type
-                        });
-                    }
-                }
-            }            
-
-            // Local function to combine ItemType Occult Gem with ItemRarity
-            void AddItemTypeOccultGem(string type, string itemTypeLoc)
-            {
-                string variant = itemTypeLoc.Contains("[") ? itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1) : string.Empty;
-                foreach (var rarity in rarities)
-                {
-                    if (!rarity.szLabel.Equals("Magic") &&
-                        !rarity.szLabel.Equals("Rare") &&
-                        !rarity.szLabel.Equals("Legendary")) continue;
-
-                    // Extract variant from rarity that matches with the current type.
-                    string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                        rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                    string name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                    if (!string.IsNullOrWhiteSpace(rarityVariant) && (language.Equals("frFR")))
-                    {
-                        name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                    }
-
-                    _itemTypeInfoList.Add(new ItemTypeInfo
-                    {
-                        Name = name,
-                        Type = type
-                    });
+                    AddItemTypeDungeonKey(itemTypeInfoList, itemTypeDetails, name);
                 }
             }
-
-            // Local function to add ItemType WitcherSigil (Whispering Wood) (Season 7)
-            void AddItemTypeWitcherSigil(string type, string itemTypeLoc)
-            {
-                string name = $"{RemoveVariantIndicator(itemTypeLoc)}".Trim();
-
-                _itemTypeInfoList.Add(new ItemTypeInfo
-                {
-                    Name = name,
-                    Type = type
-                });
-            }
-
-            // Local function to add ItemType DungeonEscalation (Escalation Sigil)
-            void AddItemTypeDungeonEscalation(string type, string itemTypeLoc)
-            {
-                string name = $"{RemoveVariantIndicator(itemTypeLoc)}".Trim();
-
-                _itemTypeInfoList.Add(new ItemTypeInfo
-                {
-                    Name = name,
-                    Type = type
-                });
-            }
-
-            // Local function to combine ItemType Horadric Jewel with ItemRarity
-            void AddItemTypeHoradricJewel(string type, string itemTypeLoc)
-            {
-                string variant = itemTypeLoc.Contains("[") ? itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1) : string.Empty;
-                foreach (var rarity in rarities)
-                {
-                    if (!rarity.szLabel.Equals("Unique")) continue;
-
-                    // Extract variant from rarity that matches with the current type.
-                    string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-                        rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-                    string name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-                    if (!string.IsNullOrWhiteSpace(rarityVariant) && (language.Equals("esES") || language.Equals("frFR")))
-                    {
-                        name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-                    }
-
-                    _itemTypeInfoList.Add(new ItemTypeInfo
-                    {
-                        Name = name,
-                        Type = type
-                    });
-                }
-            }
-
-            // Local function to add ItemType BloodiedLair (Bloodied Lair Boss Sigil) (Season 12)
-            void AddItemTypeBloodiedLairSigil(string type, string itemTypeLoc)
-            {
-                string name = $"{RemoveVariantIndicator(itemTypeLoc)}".Trim();
-
-                _itemTypeInfoList.Add(new ItemTypeInfo
-                {
-                    Name = name,
-                    Type = type
-                });
-            }
-
-            string RemoveVariantIndicator(string typeLoc)
-            {
-                // Remove variant indicator from text.
-                return typeLoc.Contains("]") ? typeLoc.Split(new char[] { '[', ']' }, StringSplitOptions.RemoveEmptyEntries)[1] : typeLoc;
-            }
-
-            // List type
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Amulet.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            string itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Amulet, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Axe.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Axe2H.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Boots.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Boots, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Bow.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Ranged, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_ChestArmor.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Chest, itemTypeLoc);
-
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}_Text\\meta\\StringList\\ItemType_Crossbow.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemType(ItemTypeConstants.Ranged, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Crossbow2H.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Ranged, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Dagger.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}_Text\\meta\\StringList\\ItemType_DaggerOffHand.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Flail.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Focus.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Offhand, itemTypeLoc);
-
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}\\meta\\StringList\\ItemType_FocusBookOffHand.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemType(ItemTypeConstants.Offhand, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Glaive.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Gloves.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Gloves, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Helm.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Helm, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Legs.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Pants, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Mace.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Mace2H.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}_Text\\meta\\StringList\\ItemType_Mace2HDruid.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_OffHandTotem.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Offhand, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Polearm.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Quarterstaff.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Ring.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Ring, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Scythe.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Scythe2H.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Shield.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Offhand, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Staff.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}_Text\\meta\\StringList\\ItemType_StaffDruid.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}_Text\\meta\\StringList\\ItemType_StaffSorcerer.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Sword.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Sword2H.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("BarbarianArsenalOverrideName", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Wand.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemType(ItemTypeConstants.Weapon, itemTypeLoc);            
-
-            // List type - Charms
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_Charm.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemTypeCharms(ItemTypeConstants.Charm, itemTypeLoc);
-
-            // List type - Horadric Seals
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_HoradricSeal.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemTypeHoradricSeal(ItemTypeConstants.HoradricSeal, itemTypeLoc);
-
-            // List type - Runes
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_ConditionRune.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemTypeRunes(ItemTypeConstants.Rune, itemTypeLoc);
-
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_EffectRune.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemTypeRunes(ItemTypeConstants.Rune, itemTypeLoc);
-
-            // List type - Sigil
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_DungeonKey.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            string variant = itemTypeLoc.Contains("[") ? itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1) : string.Empty;
-            itemTypeLoc = itemTypeLoc.Contains("]") ? itemTypeLoc.Split(new char[] { '[', ']' }, StringSplitOptions.RemoveEmptyEntries)[1] : itemTypeLoc;
-
-            _itemTypeInfoList.Add(new ItemTypeInfo
-            {
-                Name = itemTypeLoc,
-                Type = ItemTypeConstants.Sigil
-            });
-
-            //foreach (var quality in qualities)
-            //{
-            //    if (string.IsNullOrWhiteSpace(quality.szText)) continue;
-
-            //    // Extract variant from quality that matches with the current type.
-            //    string qualityVariant = string.IsNullOrWhiteSpace(variant) ? quality.szText :
-            //        quality.szText.Substring(quality.szText.IndexOf(variant) + variant.Length, (quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length) == -1 ? quality.szText.Length : quality.szText.IndexOf("[", quality.szText.IndexOf(variant) + variant.Length)) - (quality.szText.IndexOf(variant) + variant.Length));
-
-            //    string name = $"{RemoveVariantIndicator(qualityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-            //    if (!string.IsNullOrWhiteSpace(qualityVariant) && 
-            //        (language.Equals("frFR") || language.Equals("ptBR")))
-            //    {
-            //        name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(qualityVariant)}".Trim();
-            //    }
-
-            //    _itemTypeInfoList.Add(new ItemTypeInfo
-            //    {
-            //        Name = name,
-            //        Type = ItemTypeConstants.Sigil
-            //    });
-            //}
-
-            // List type - Temper Manual
-            //jsonAsText = File.ReadAllText($"{_d4datePath}json\\{language}_Text\\meta\\StringList\\ItemType_TemperManual.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //variant = itemTypeLoc.Contains("[") ? itemTypeLoc.Substring(0, itemTypeLoc.IndexOf("]") + 1) : string.Empty;
-
-            //foreach (var rarity in rarities)
-            //{
-            //    // Extract variant from rarity that matches with the current type.
-            //    string rarityVariant = string.IsNullOrWhiteSpace(variant) ? rarity.szText :
-            //        rarity.szText.Substring(rarity.szText.IndexOf(variant) + variant.Length, (rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length) == -1 ? rarity.szText.Length : rarity.szText.IndexOf("[", rarity.szText.IndexOf(variant) + variant.Length)) - (rarity.szText.IndexOf(variant) + variant.Length));
-
-            //    string name = $"{RemoveVariantIndicator(rarityVariant)} {RemoveVariantIndicator(itemTypeLoc)}".Trim();
-            //    if (!string.IsNullOrWhiteSpace(rarityVariant) && (language.Equals("frFR")))
-            //    {
-            //        name = $"{RemoveVariantIndicator(itemTypeLoc)} {RemoveVariantIndicator(rarityVariant)}".Trim();
-            //    }
-
-            //    _itemTypeInfoList.Add(new ItemTypeInfo
-            //    {
-            //        Name = name,
-            //        Type = ItemTypeConstants.Temper
-            //    });
-            //}
-
-            // List type - Occult Gem (Season 7)
-            //jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_SeasonalSocketable.stl.json");
-            //localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            //itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            //AddItemTypeOccultGem(ItemTypeConstants.OccultGem, itemTypeLoc);
-
-            // List type - Whispering Wood (Season 7 Sigil)
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\Item_S07_WitcherSigil.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemTypeWitcherSigil(ItemTypeConstants.WitcherSigil, itemTypeLoc);
-
-            // List type - Escalating Sigil (Season 9+ Sigil)
-            fileLocation = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_DungeonKey_DungeonEscalation.stl.json";
-            if (File.Exists(fileLocation))
-            {
-                jsonAsText = File.ReadAllText(fileLocation);
-                localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-                itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                AddItemTypeDungeonEscalation(ItemTypeConstants.DungeonEscalation, itemTypeLoc);
-            }
-
-            // List type - Horadric Jewel (Season 9)
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_SeasonalSocketable.stl.json");
-            localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-            itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-            AddItemTypeHoradricJewel(ItemTypeConstants.HoradricJewel, itemTypeLoc);
-
-            // List type - BloodiedLair Sigil (Season 12 Sigil)
-            fileLocation = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\ItemType_DungeonKey_BloodiedLair.stl.json";
-            if (File.Exists(fileLocation))
-            {
-                jsonAsText = File.ReadAllText(fileLocation);
-                localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-                itemTypeLoc = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                AddItemTypeBloodiedLairSigil(ItemTypeConstants.BloodiedLair, itemTypeLoc);
-            }
-
-            // Save
-            SaveItemTypes(language);
         }
 
-        private void SaveItemTypes(string language)
+        private void AddItemType(List<ItemTypeInfo> itemTypeInfoList, ItemTypeDetails itemTypeDetails, string name, string barbarianArsenalOverrideName)
         {
-            string fileName = $"Data/ItemTypes.{language}.json";
+            string itemTypeConstant = GetItemTypeConstant(itemTypeDetails);
+            string genderTag = ParserHelpers.GetGenderTag(name);
+            string rarityWithGenderUnique = ParserHelpers.GetGenderText(genderTag,
+                _rarities.First(r => r.SzLabel.Equals(ItemRarityConstants.Unique, StringComparison.OrdinalIgnoreCase)).SzText);
+            string rarityWithGenderMythic = ParserHelpers.GetGenderText(genderTag,
+                _rarities.First(r => r.SzLabel.Equals(ItemRarityConstants.Mythic, StringComparison.OrdinalIgnoreCase)).SzText);
+            string rarityWithGenderMythicUnique = $"{rarityWithGenderMythic} {rarityWithGenderUnique}";
+
+            foreach (var quality in _qualities)
+            {
+                foreach (var rarity in _rarities)
+                {
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Set)) continue;
+
+                    string qualityWithGender = ParserHelpers.GetGenderText(genderTag, quality.SzText);
+                    string rarityWithGender = ParserHelpers.GetGenderText(genderTag, rarity.SzText);
+
+                    // Add item type
+                    string itemType = ParserHelpers.GetGenderText(genderTag, name);
+                    string itemName = GetItemName(qualityWithGender, rarityWithGender, itemType);
+                    AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+
+                    // Add item type (Mythic Unique)
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Mythic))
+                    {
+                        itemName = GetItemName(qualityWithGender, rarityWithGenderMythicUnique, itemType);
+                        AddItemTypeToList(itemTypeInfoList, itemName, $"{ItemRarityConstants.Mythic}{ItemRarityConstants.Unique}", itemTypeConstant);
+                    }
+
+                    // Add item type - barbarianArsenalOverrideName
+                    if (!string.IsNullOrWhiteSpace(barbarianArsenalOverrideName))
+                    {
+                        itemType = ParserHelpers.GetGenderText(genderTag, barbarianArsenalOverrideName);
+                        itemName = GetItemName(qualityWithGender, rarityWithGender, itemType);
+                        AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+
+                        // Add item type - barbarianArsenalOverrideName (Mythic Unique)
+                        if (rarity.SzLabel.Equals(ItemRarityConstants.Mythic))
+                        {
+                            itemName = GetItemName(qualityWithGender, rarityWithGenderMythicUnique, itemType);
+                            AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void AddItemTypeSeasonal16(List<ItemTypeInfo> itemTypeInfoList, ItemTypeDetails itemTypeDetails, string name, string barbarianArsenalOverrideName)
+        {
+            string itemTypeConstant = GetItemTypeConstant(itemTypeDetails);
+            string genderTag = ParserHelpers.GetGenderTag(name);
+            string rarityWithGenderHoradric = ParserHelpers.GetGenderText(genderTag,
+                _itemQuality.ArStrings.FirstOrDefault(r => r.SzLabel.Equals("Ullo Sar", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty);
+
+            if (string.IsNullOrWhiteSpace(rarityWithGenderHoradric)) return;
+
+            foreach (var quality in _qualities)
+            {
+                foreach (var rarity in _rarities)
+                {
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Normal)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Magic)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Rare)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Unique)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Set)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Mythic)) continue;
+
+                    string qualityWithGender = ParserHelpers.GetGenderText(genderTag, quality.SzText);
+                    string rarityWithGender = ParserHelpers.GetGenderText(genderTag, rarity.SzText);
+
+                    // Add item type
+                    string itemType = ParserHelpers.GetGenderText(genderTag, name);
+                    string itemName = GetItemName(qualityWithGender, $"{rarityWithGenderHoradric} {rarityWithGender}", itemType);
+                    AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+
+                    // Add item type - barbarianArsenalOverrideName
+                    if (!string.IsNullOrWhiteSpace(barbarianArsenalOverrideName))
+                    {
+                        itemType = ParserHelpers.GetGenderText(genderTag, barbarianArsenalOverrideName);
+                        itemName = GetItemName(qualityWithGender, $"{rarityWithGenderHoradric} {rarityWithGender}", itemType);
+                        AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+                    }
+                }
+            }
+        }
+
+        private void AddItemTypeTalisman(List<ItemTypeInfo> itemTypeInfoList, ItemTypeDetails itemTypeDetails, string name)
+        {
+            string itemTypeConstant = GetItemTypeConstant(itemTypeDetails);
+            string genderTag = ParserHelpers.GetGenderTag(name);
+            string rarityWithGenderUnique = ParserHelpers.GetGenderText(genderTag,
+                _rarities.First(r => r.SzLabel.Equals(ItemRarityConstants.Unique, StringComparison.OrdinalIgnoreCase)).SzText);
+            string rarityWithGenderMythic = ParserHelpers.GetGenderText(genderTag,
+                _rarities.First(r => r.SzLabel.Equals(ItemRarityConstants.Mythic, StringComparison.OrdinalIgnoreCase)).SzText);
+            string rarityWithGenderMythicUnique = $"{rarityWithGenderMythic} {rarityWithGenderUnique}";
+
+            foreach (var quality in _qualities)
+            {
+                foreach (var rarity in _rarities)
+                {
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Normal)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Set) && itemTypeDetails.ItemLabels.Contains(70)) continue;
+
+                    string qualityWithGender = ParserHelpers.GetGenderText(genderTag, quality.SzText);
+                    string rarityWithGender = ParserHelpers.GetGenderText(genderTag, rarity.SzText);
+
+                    // Add item type
+                    string itemType = ParserHelpers.GetGenderText(genderTag, name);
+                    string itemName = GetItemName(qualityWithGender, rarityWithGender, itemType);
+                    AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+
+                    // Add item type (Mythic Unique)
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Mythic))
+                    {
+                        itemName = GetItemName(qualityWithGender, rarityWithGenderMythicUnique, itemType);
+                        AddItemTypeToList(itemTypeInfoList, itemName, $"{ItemRarityConstants.Mythic}{ItemRarityConstants.Unique}", itemTypeConstant);
+                    }
+                }
+            }
+        }
+
+        private void AddItemTypeRune(List<ItemTypeInfo> itemTypeInfoList, ItemTypeDetails itemTypeDetails, string name)
+        {
+            string itemTypeConstant = GetItemTypeConstant(itemTypeDetails);
+            string genderTag = ParserHelpers.GetGenderTag(name);
+
+            foreach (var quality in _qualities)
+            {
+                foreach (var rarity in _rarities)
+                {
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Normal)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Unique)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Set)) continue;
+                    if (rarity.SzLabel.Equals(ItemRarityConstants.Mythic)) continue;
+
+                    string qualityWithGender = ParserHelpers.GetGenderText(genderTag, quality.SzText);
+                    string rarityWithGender = ParserHelpers.GetGenderText(genderTag, rarity.SzText);
+
+                    // Add item type
+                    string itemType = ParserHelpers.GetGenderText(genderTag, name);
+                    string itemName = GetItemName(qualityWithGender, rarityWithGender, itemType);
+                    AddItemTypeToList(itemTypeInfoList, itemName, rarity.SzLabel, itemTypeConstant);
+                }
+            }
+        }
+
+        private void AddItemTypeDungeonKey(List<ItemTypeInfo> itemTypeInfoList, ItemTypeDetails itemTypeDetails, string name)
+        {
+            if (itemTypeDetails.FileNameLocalisation.Equals("ItemType_DungeonKey_Bloodied.stl.json")) return;
+            if (itemTypeDetails.FileNameLocalisation.Equals("ItemType_DungeonKey_BloodiedLair.stl.json")) return;
+            if (itemTypeDetails.FileNameLocalisation.Equals("ItemType_DungeonKey_Slaughterhouse.stl.json")) return;
+
+            string itemTypeConstant = string.Empty;
+            string genderTag = ParserHelpers.GetGenderTag(name);
+            if (itemTypeDetails.FileNameLocalisation.Equals("ItemType_DungeonKey.stl.json"))
+            {
+                itemTypeConstant = ItemTypeConstants.Sigil;
+            }
+            else if (itemTypeDetails.FileNameLocalisation.Equals("ItemType_DungeonKey_DungeonEscalation.stl.json"))
+            {
+                itemTypeConstant = ItemTypeConstants.DungeonEscalation;
+            }
+
+            // Add item type
+            string itemType = ParserHelpers.GetGenderText(genderTag, name);
+            AddItemTypeToList(itemTypeInfoList, itemType, string.Empty, itemTypeConstant);
+        }
+
+        private void AddItemTypeToList(List<ItemTypeInfo> itemTypeInfoList, string itemName, string rarity, string itemTypeConstant)
+        {
+            if (!itemTypeInfoList.Any(t => t.Name.Equals(itemName)))
+            {
+                itemTypeInfoList.Add(new ItemTypeInfo
+                {
+                    Name = itemName,
+                    Rarerity = rarity,
+                    Type = itemTypeConstant
+                });
+            }
+        }
+
+        /// <summary>
+        /// True when the language puts the item type before the quality and rarity text.
+        /// </summary>
+        private static bool IsItemTypeFirst(string languageId)
+        {
+            return ItemTypeFirstLanguageIds.Contains(languageId);
+        }
+
+        /// <summary>
+        /// Combines quality, rarity and item type, e.g. "Ancestral Legendary Helm" (enUS) or
+        /// "Heaume ancestral légendaire" (frFR). The order of quality and rarity comes from the FormatString
+        /// of the language, only the position of the item type is set by <see cref="IsItemTypeFirst"/>.
+        /// </summary>
+        private string GetItemName(string quality, string rarity, string itemType)
+        {
+            string qualityAndRarity = _formatString
+                .Replace("{s1}", quality)
+                .Replace("{s2}", rarity)
+                .Trim();
+
+            string separator = NoSpaceLanguageIds.Contains(_languageId) ? string.Empty : " ";
+
+            return IsItemTypeFirst(_languageId)
+                ? $"{itemType}{separator}{qualityAndRarity}".Trim()
+                : $"{qualityAndRarity}{separator}{itemType}".Trim();
+        }
+
+        private string GetItemTypeConstant(ItemTypeDetails itemTypeDetails)
+        {
+            string itemTypeConstant;
+            // PlayerEquippable
+            if (itemTypeDetails.ItemLabels.Contains(0) &&
+                !itemTypeDetails.ItemLabels.Contains(10) &&
+                !itemTypeDetails.ItemLabels.Contains(11) &&
+                !itemTypeDetails.ItemLabels.Contains(23))
+            {
+                itemTypeConstant = ItemTypeConstants.Weapon;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(10) ||
+                     itemTypeDetails.ItemLabels.Contains(11))
+            {
+                itemTypeConstant = ItemTypeConstants.Ranged;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(16))
+            {
+                itemTypeConstant = ItemTypeConstants.Helm;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(17))
+            {
+                itemTypeConstant = ItemTypeConstants.Chest;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(19))
+            {
+                itemTypeConstant = ItemTypeConstants.Ring;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(23))
+            {
+                itemTypeConstant = ItemTypeConstants.Offhand;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(26))
+            {
+                itemTypeConstant = ItemTypeConstants.Amulet;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(28))
+            {
+                itemTypeConstant = ItemTypeConstants.Gloves;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(29))
+            {
+                itemTypeConstant = ItemTypeConstants.Boots;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(30))
+            {
+                itemTypeConstant = ItemTypeConstants.Pants;
+            } // Talisman Seal / Charm 
+            else if (itemTypeDetails.ItemLabels.Contains(70))
+            {
+                itemTypeConstant = ItemTypeConstants.HoradricSeal;
+            }
+            else if (itemTypeDetails.ItemLabels.Contains(71))
+            {
+                itemTypeConstant = ItemTypeConstants.Charm;
+            } // ConditionRune / EffectRune
+            else if (itemTypeDetails.ItemLabels.Contains(41) ||
+                     itemTypeDetails.ItemLabels.Contains(42))
+            {
+                itemTypeConstant = ItemTypeConstants.Rune;
+            }
+            else
+            {
+                throw new NotImplementedException($"No matching ItemTypeConstants found: {string.Join(", ", itemTypeDetails.ItemLabels)}");
+            }
+
+            return itemTypeConstant;
+        }
+
+        private void SaveItemTypes(string languageId)
+        {
+            string fileName = $"Data/ItemTypes.{languageId}.json";
             string path = Path.GetDirectoryName(fileName) ?? string.Empty;
             Directory.CreateDirectory(path);
 
             using FileStream stream = File.Create(fileName);
             var options = new JsonSerializerOptions { WriteIndented = true };
             options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
-            JsonSerializer.Serialize(stream, _itemTypeInfoList, options);
+            JsonSerializer.Serialize(stream, _itemTypeInfoDictionary[languageId], options);
         }
 
         #endregion
+
     }
 }

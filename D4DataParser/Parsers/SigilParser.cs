@@ -1,34 +1,42 @@
-﻿using D4DataParser.Entities;
-using D4DataParser.Entities.D4Data;
-using D4DataParser.Helpers;
+﻿using D4DataParser.Constants;
+using D4DataParser.Entities;
+using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
+using D4DataParser.Interfaces;
+using D4DataParser.Messages;
+using D4DataParser.ViewModels.Entities;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Tasks;
-using System.Windows;
-using System.Xml.Linq;
 
 namespace D4DataParser.Parsers
 {
     public class SigilParser
     {
-        private string _d4dataPath = string.Empty;
-        private List<string> _languages = new List<string>();
-        private List<SigilInfo> _sigilInfoList = new List<SigilInfo>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
+
+        private string _languageId = string.Empty;
+        private Dictionary<string, List<SigilInfo>> _sigilInfoDictionary = new();
+
+        // D4Data repo data
+        private KeyedDungeonTypesMeta _keyedDungeonTypesMeta = new();
+        private Dictionary<long, string> _sigilDictionary = new();
+        private Localisation _uiToolTips = new();
+        private Localisation _zoneMetaList = new();
 
         // Start of Constructors region
 
         #region Constructors
 
-        public SigilParser()
+        public SigilParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -43,7 +51,7 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
 
         #endregion
 
@@ -57,44 +65,47 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var elapsedMs = watch.ElapsedMilliseconds;
 
-            foreach (var language in _languages)
+            // Reset
+            _sigilDictionary.Clear();
+            _sigilInfoDictionary.Clear();
+
+            // Parse CoreTOC.dat.json -- Sigils
+            string coreTOCPath = $"{GameDataJsonPath}\\base\\CoreTOC.dat.json";
+            int coreTocGroupIndex = 42;
+            var jsonAsText = File.ReadAllText(coreTOCPath);
+            var coreTocDictionary = System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ?? new Dictionary<long, Dictionary<long, string>>();
+            _sigilDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex) ? coreTocDictionary[coreTocGroupIndex] : new Dictionary<long, string>();
+
+            // Parse KeyedDungeonTypes.gam.json
+            jsonAsText = File.ReadAllText($"{GameDataJsonPath}\\base\\meta\\GameBalance\\KeyedDungeonTypes.gam.json");
+            _keyedDungeonTypesMeta = System.Text.Json.JsonSerializer.Deserialize<KeyedDungeonTypesMeta>(jsonAsText) ?? new KeyedDungeonTypesMeta();
+
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
             {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
+                if (language.IsEnabled)
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    _sigilInfoList.Clear();
-                    ParseByLanguage(language);
-                    ValidateSigils();
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
+                    {
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})", false);
+                        ParseByLanguage(language.Id);
+                    }
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
                 }
             }
 
@@ -102,318 +113,303 @@ namespace D4DataParser.Parsers
             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            // Dungeons
+            _languageId = languageId;
 
-            // Local function to create SigilInfo for dungeon locations.
-            SigilInfo GetSigilInfoFromDungeonId(string fileName)
-            {
-                SigilInfo sigilInfo = new SigilInfo();
+            // Initialise RuneInfo
+            var sigilInfoList = new List<SigilInfo>();
+            _sigilInfoDictionary[languageId] = sigilInfoList;
 
-                // e.g. World_DGN_Frac_AnicasClaim.stl.json
-                var jsonAsText = File.ReadAllText(fileName);
-                var localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+            // Parse "UIToolTips.stl.json"
+            string directory = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\";
+            string jsonAsText = File.ReadAllText($"{directory}UIToolTips.stl.json");
+            _uiToolTips = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
 
-                string name = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.szText ?? "missing name";
-                string description = localisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("Desc", StringComparison.OrdinalIgnoreCase))?.szText ?? "missing description";
-
-                sigilInfo.IdSno = localisation.__snoID__;
-                sigilInfo.Name = name.Trim();
-                sigilInfo.Description = description;
-                sigilInfo.Type = "Dungeon";
-                sigilInfo.IsSeasonal = IsDungeonActive(Path.GetFileNameWithoutExtension(localisation.__fileName__));
-
-                return sigilInfo;
-            }
-
-            // Local function to check for active seasonal dungeons
-            bool IsDungeonActive(string dungeonName)
-            {
-                dungeonName = dungeonName.Replace("World_", string.Empty);
-
-                // Nightmare dungeons - ".\d4data\json\base\meta\GameBalance\KeyedDungeonTypes.gam.json"
-                var jsonAsText = File.ReadAllText($"{_d4dataPath}json\\base\\meta\\GameBalance\\KeyedDungeonTypes.gam.json");
-                var keyedDungeonTypesMeta = System.Text.Json.JsonSerializer.Deserialize<KeyedDungeonTypesMeta>(jsonAsText) ?? new KeyedDungeonTypesMeta();
-                var dungeonEntry = keyedDungeonTypesMeta.ptData[0].tEntries.FirstOrDefault(t => t.tHeader.szName.Equals("NightmareDungeon"));
-                if (dungeonEntry != null)
-                {
-                    bool isSeasonal = dungeonEntry.arDungeons.Any(d => d.name.Equals(dungeonName, StringComparison.OrdinalIgnoreCase));
-                    if (isSeasonal) return true;
-                }
-
-                return false;
-            }
-
-            var directory = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => Path.GetFileName(file).StartsWith("World_DGN_", StringComparison.OrdinalIgnoreCase));
-                foreach (string fileName in fileEntries)
-                {
-                    _sigilInfoList.Add(GetSigilInfoFromDungeonId(fileName));
-                }
-            }
-
-            // Zones - ".\d4data\json\enUS_Text\meta\StringList\Zones.stl.json"
-            directory = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\";
+            // Parse "Zones.stl.json"
             string fileNameLoc = $"{directory}Zones.stl.json";
-            string prefix = string.Empty;
-            string jsonAsText = File.ReadAllText(fileNameLoc);
-            var zoneMetaList = JsonSerializer.Deserialize<Localisation>(jsonAsText)?.arStrings ?? new List<ArString>();
+            jsonAsText = File.ReadAllText(fileNameLoc);
+            _zoneMetaList = JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
 
-            // Local function used by DungeonZoneInfo
-            string GetSigilDungeonZoneInfo(string idName)
+            // Get sigil info - dungeons
+            var fileEntries = Directory.EnumerateFiles(directory).Where(file =>
+                Path.GetFileName(file).StartsWith("World_DGN_", StringComparison.OrdinalIgnoreCase));
+            foreach (string fileName in fileEntries)
             {
-                switch (idName)
+                sigilInfoList.Add(GetSigilInfoFromDungeonId(fileName));
+            }
+
+            // Get sigil info - positive, minor, and major affixes.
+            // "DungeonAffix_Positive_AttackMoveSpeedOnKill.stl.json"
+            // "DungeonAffix_Minor_Monster_AntiCC.stl.json"
+            // "DungeonAffix_Major_Avenger.stl.json"
+            fileEntries = Directory.EnumerateFiles($"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\", "*.*",
+                    SearchOption.TopDirectoryOnly)
+                .Where(s =>
+                    s.Contains("DungeonAffix_Positive_", StringComparison.OrdinalIgnoreCase) ||
+                    s.Contains("DungeonAffix_Minor_", StringComparison.OrdinalIgnoreCase) ||
+                    s.Contains("DungeonAffix_Major_", StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (string fileName in fileEntries)
+            {
+                sigilInfoList.Add(GetSigilInfoFromAffixLocalisation(fileName));
+            }
+
+            // Get sigil info - custom
+            // - MonsterLevel, e.g. "Monster Level:"
+            // - ItemDungeonAffixResses, e.g. "Revives Allowed:"
+            sigilInfoList.Add(GetCustomSigilInfoFromUiTooltips("MonsterLevel"));
+            sigilInfoList.Add(GetCustomSigilInfoFromUiTooltips("ItemDungeonAffixResses"));
+
+            // Update sigil info - dungeons, affixes
+            foreach (var sigilInfo in sigilInfoList)
+            {
+                if (_sigilDictionary.ContainsKey(long.Parse(sigilInfo.IdSno)))
                 {
-                    case var _ when idName.Contains("_Frac_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_FRACTURED_PEAKS", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    case var _ when idName.Contains("_Hawe_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_HAWAZAR_SWAMPS", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    case var _ when idName.Contains("_Kehj_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_KEHJISTAN", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    case var _ when idName.Contains("_Naha_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_NAHANTU", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    case var _ when idName.Contains("_Scos_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_SCOSGLEN", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    case var _ when idName.Contains("_Step_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_DRY_STEPPES", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    case var _ when idName.Contains("_Skov_", StringComparison.OrdinalIgnoreCase):
-                        return zoneMetaList.FirstOrDefault(z => z.szLabel.Equals("ZONE_SKOVOS", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    default:
-                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Zone not found for {idName}");
-                        break;
-                }
-
-                return string.Empty;
-            }
-
-            // Local function used by DungeonZoneInfo
-            string GetSigilDungeonZoneInfoPrefix()
-            {
-                string directory = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\";
-                string fileNameLoc = $"{directory}UIToolTips.stl.json";
-                string prefix = string.Empty;
-                var jsonAsText = File.ReadAllText(fileNameLoc);
-                var localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
-                if (localisation != null)
-                {
-                    var sigilLocalisationInfo = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("ItemDungeonZoneInfo", StringComparison.CurrentCultureIgnoreCase));
-                    if (sigilLocalisationInfo != null)
-                    {
-                        prefix = sigilLocalisationInfo.szText;
-                    }
-                }
-
-                prefix = prefix.Replace("{c_white}", string.Empty);
-                prefix = prefix.Replace("{/c_white}", string.Empty);
-                prefix = prefix.Replace("{s1}", string.Empty);
-                prefix = prefix.Replace("{s2}", string.Empty);
-                prefix = prefix.Trim();
-
-                return prefix;
-            }
-
-            // Add missing IdName for sigils of type Dungeon
-            int coreTOCIndex = 42;
-            jsonAsText = File.ReadAllText($"{_d4dataPath}json\\base\\CoreTOC.dat.json");
-            var coreTOCDictionary = JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText);
-            var sigilDictionary = coreTOCDictionary[coreTOCIndex];
-            foreach (var sigilInfo in _sigilInfoList)
-            {
-                sigilInfo.IdName = sigilDictionary[sigilInfo.IdSno];
-            }
-
-            // Add missing DungeonZoneInfo for sigils of type Dungeon
-            string dungeonZoneInfoPrefix = GetSigilDungeonZoneInfoPrefix();
-            foreach (var sigilInfo in _sigilInfoList.Where(s => s.Type.Equals("Dungeon")))
-            {
-                sigilInfo.DungeonZoneInfo = $"{dungeonZoneInfoPrefix} {GetSigilDungeonZoneInfo(sigilInfo.IdName)}";
-            }
-
-            // Affixes (Positive, Minor, Major)
-            // ".\d4data\json\enUS_Text\meta\StringList\DungeonAffix_Positive_AttackMoveSpeedOnKill.stl.json"
-            // ".\d4data\json\enUS_Text\meta\StringList\DungeonAffix_Minor_Monster_AntiCC.stl.json"
-            // ".\d4data\json\enUS_Text\meta\StringList\DungeonAffix_Major_Avenger.stl.json"
-            var affixFiles = Directory.EnumerateFiles($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\", "*.*", SearchOption.TopDirectoryOnly)
-            .Where(s => s.Contains("DungeonAffix_Positive_", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("DungeonAffix_Minor_", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("DungeonAffix_Major_", StringComparison.OrdinalIgnoreCase)).ToList();
-
-            // Remove seasonal (S14)
-            affixFiles.RemoveAll(s => s.Contains("_DungeonAffix", StringComparison.OrdinalIgnoreCase));
-
-            var affixes = new List<Localisation>();
-            foreach (var affixFile in affixFiles) 
-            {
-                jsonAsText = File.ReadAllText(affixFile);
-                var affix = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
-                affixes.Add(affix);
-            }
-
-            // Local function to create SigilInfo object from the affix localisation
-            SigilInfo GetSigilInfoFromAffixLocalisation(Localisation affixLocalisation)
-            {
-                SigilInfo sigilInfo = new SigilInfo();
-
-                string fileName = affixLocalisation.__fileName__;
-                string name = string.Empty;
-                string description = string.Empty;
-                if (fileName.Contains("_Positive_"))
-                {
-                    name = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("AffixName", StringComparison.OrdinalIgnoreCase)).szText;
-                    description = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("AffixDesc", StringComparison.OrdinalIgnoreCase))?.szText;
-                    if (string.IsNullOrWhiteSpace(description))
-                    {
-                        description = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("AffixDesc_Legendary", StringComparison.OrdinalIgnoreCase))?.szText;
-                    }
-                    sigilInfo.Type = "Positive";
-                }
-                else if (fileName.Contains("_Minor_"))
-                {
-                    name = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("AffixName", StringComparison.OrdinalIgnoreCase)).szText;
-                    description = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("AffixDesc_Legendary", StringComparison.OrdinalIgnoreCase))?.szText ?? string.Empty;
-                    sigilInfo.Type = "Minor";
-                }
-                else if (fileName.Contains("_Major_"))
-                {
-                    name = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.Equals("AffixName", StringComparison.OrdinalIgnoreCase)).szText;
-                    description = affixLocalisation.arStrings.FirstOrDefault(s => s.szLabel.StartsWith("AffixDesc", StringComparison.OrdinalIgnoreCase)).szText;
-                    sigilInfo.Type = "Major";
-                }
-
-                sigilInfo.IdSno = affixLocalisation.__snoID__;
-                sigilInfo.Name = name;
-                sigilInfo.Description = description;
-
-                return sigilInfo;
-            }
-
-            // Add all Postive, Minor, and Major affixes.
-            // Missing IdName property at this step. Will be added further in the update process.
-            foreach (var affix in affixes)
-            {
-                _sigilInfoList.Add(GetSigilInfoFromAffixLocalisation(affix));
-            }
-
-            // Add missing IdName
-            foreach (var sigilInfo in _sigilInfoList)
-            {
-                if(sigilDictionary.ContainsKey(sigilInfo.IdSno))
-                {
-                    sigilInfo.IdName = sigilDictionary[sigilInfo.IdSno];
+                    sigilInfo.IdName = _sigilDictionary[long.Parse(sigilInfo.IdSno)];
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Missing IdName for Sigil with IdSno {sigilInfo.IdSno}");
-                }
-            }
-
-            // Local function for misc affixes, e.g. monster lvl, max resses.
-            SigilInfo GetCustomSigilInfoFromUITooltips(string idName)
-            {
-                SigilInfo sigilInfo = new SigilInfo();
-
-                string directory = $"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\";
-                string fileNameLoc = $"{directory}UIToolTips.stl.json";
-                var jsonAsText = File.ReadAllText(fileNameLoc);
-                var localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
-                if (localisation != null)
-                {
-                    var sigilLocalisationInfo = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals(idName, StringComparison.CurrentCultureIgnoreCase));
-                    if (sigilLocalisationInfo != null)
+                    if (string.IsNullOrEmpty(sigilInfo.IdName))
                     {
-                        sigilInfo.IdSno = sigilLocalisationInfo.hLabel;
-                        sigilInfo.IdName = sigilLocalisationInfo.szLabel;
-                        sigilInfo.Name = sigilLocalisationInfo.szText;
-                        sigilInfo.Description = string.Empty;
-                        sigilInfo.Type = "Misc";
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Missing IdName for Sigil with IdSno {sigilInfo.IdSno}");
+                        BasicNotifier.Warn(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Missing IdName for Sigil with IdSno {sigilInfo.IdSno}",
+                            false);
                     }
                 }
-
-                return sigilInfo;
             }
 
-            // Add custom sigil affixes
-            // - MonsterLevel, e.g. "Monster Level:"
-            // - ItemDungeonAffixResses, e.g. "Revives Allowed:"
-            _sigilInfoList.Add(GetCustomSigilInfoFromUITooltips("MonsterLevel"));
-            _sigilInfoList.Add(GetCustomSigilInfoFromUITooltips("ItemDungeonAffixResses"));
-
-            // Beautify names and descriptions
-            foreach (var sigilInfo in _sigilInfoList)
+            // Update sigil info - dungeons
+            foreach (var sigilInfo in sigilInfoList.Where(s => s.Type.Equals("Dungeon")))
             {
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_bonus}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_legendary}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_magic}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_mythic}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_rare}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_resource}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_unique}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{c_white}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{/c}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{icon:Marker_Season_Green,2.5}", string.Empty);
-                sigilInfo.Name = sigilInfo.Name.Replace("{s1}", string.Empty);
+                sigilInfo.DungeonZoneInfo =
+                    $"{GetSigilDungeonZoneInfoPrefix()} {GetSigilDungeonZoneInfo(sigilInfo.IdName)}";
+            }
 
-                sigilInfo.Description = sigilInfo.Description.Replace("{c_rare}", string.Empty);
-                sigilInfo.Description = sigilInfo.Description.Replace("{c_unique}", string.Empty);
-                sigilInfo.Description = sigilInfo.Description.Replace("{/c}", string.Empty);
+            // Cleanup names and descriptions
+            foreach (var sigilInfo in sigilInfoList)
+            {
+                sigilInfo.Name = ParserHelpers.RemoveTextStyling(sigilInfo.Name);
+                sigilInfo.Description = ParserHelpers.RemoveTextStyling(sigilInfo.Description);
             }
 
             // Sort
-            _sigilInfoList.Sort((x, y) =>
+            sigilInfoList.Sort((x, y) =>
             {
                 return string.Compare(x.Name, y.Name, StringComparison.Ordinal);
             });
 
-            // Remove sigils with no IdName
-            _sigilInfoList.RemoveAll(s => string.IsNullOrWhiteSpace(s.IdName));
+            // Remove sigils with no Name
+            sigilInfoList.RemoveAll(s => string.IsNullOrWhiteSpace(s.Name));
 
-            // Remove duplicates (will otherwise cause issues for OCR)
-            _sigilInfoList.RemoveAll(s => s.IdName.Equals("DungeonAffix_Major_Boss_MegaDemon_Tier31", StringComparison.OrdinalIgnoreCase)); // use DungeonAffix_Major_Boss_MegaDemon_Tier96
-            _sigilInfoList.RemoveAll(s => s.IdName.Equals("DungeonAffix_Minor_Monster_Barrier", StringComparison.OrdinalIgnoreCase)); // use DungeonAffix_Major_Monster_Barrier
-            
-            // Only an issue for some languages.
-            //_sigilInfoList.RemoveAll(s => s.IdName.Equals("DungeonAffix_Positive_GlyphXP_EvergreenVersion", StringComparison.OrdinalIgnoreCase)); // use DungeonAffix_Positive_GlyphXP
+            // Combine similar sigils - Create lists
+            foreach (var sigilInfo in sigilInfoList)
+            {
+                var sigilInfoDuplicates = sigilInfoList.FindAll(s => s.Name.Equals(sigilInfo.Name));
+                foreach (var sigilInfoDuplicate in sigilInfoDuplicates)
+                {
+                    sigilInfo.IdSnoList.Add(sigilInfoDuplicate.IdSno);
+                    sigilInfo.IdNameList.Add(sigilInfoDuplicate.IdName);
+                }
+            }
 
-            // Delete unwanted sigils
-            _sigilInfoList.RemoveAll(s => s.IdName.Equals("DungeonAffix_Positive_S03_LTE_LunarNewYearShrine", StringComparison.OrdinalIgnoreCase));
+            // Combine similar sigils - Sort. To keep output files consistent across versions.
+            foreach (var sigilInfo in sigilInfoList)
+            {
+                sigilInfo.IdSnoList.Sort((x, y) =>
+                {
+                    return string.Compare(x, y, StringComparison.Ordinal);
+                });
+                sigilInfo.IdNameList.Sort((x, y) =>
+                {
+                    return string.Compare(x, y, StringComparison.Ordinal);
+                });
+            }
 
-            // Save
-            SaveSigils(language);
+            // Combine similar sigils - Update sno/name
+            foreach (var sigilInfo in sigilInfoList)
+            {
+                sigilInfo.IdSno = string.Join(";", sigilInfo.IdSnoList);
+                sigilInfo.IdName = string.Join(";", sigilInfo.IdNameList);
+            }
+
+            SaveSigils(languageId);
+            ValidateSigils(languageId);
         }
 
-        private void SaveSigils(string language)
+        private SigilInfo GetCustomSigilInfoFromUiTooltips(string idName)
         {
-            string fileName = $"Data/Sigils.{language}.json";
+            SigilInfo sigilInfo = new SigilInfo();
+
+            var localisationInfo = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(idName, StringComparison.CurrentCultureIgnoreCase));
+            if (localisationInfo != null)
+            {
+                sigilInfo.IdSno = localisationInfo.HLabel.ToString();
+                sigilInfo.IdName = localisationInfo.SzLabel;
+                sigilInfo.Name = localisationInfo.SzText;
+                sigilInfo.Description = string.Empty;
+                sigilInfo.Type = "Misc";
+
+                sigilInfo.Name = sigilInfo.Name.Replace("{s1}", string.Empty);
+                sigilInfo.Name = sigilInfo.Name.Trim();
+            }
+
+            return sigilInfo;
+        }
+
+        private string GetSigilDungeonZoneInfo(string idName)
+        {
+            switch (idName)
+            {
+                case var _ when idName.Contains("_Frac_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_FRACTURED_PEAKS", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Jakarta_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_NONE", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Hawe_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_HAWAZAR_SWAMPS", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Kehj_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_KEHJISTAN", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Naha_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_NAHANTU", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Scos_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_SCOSGLEN", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Step_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_DRY_STEPPES", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                case var _ when idName.Contains("_Skov_", StringComparison.OrdinalIgnoreCase):
+                    return _zoneMetaList.ArStrings.FirstOrDefault(z => z.SzLabel.Equals("ZONE_SKOVOS", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                default:
+                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Zone not found for {idName}");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Zone not found for {idName}", false);
+                    break;
+            }
+
+            return string.Empty;
+        }
+
+        private string GetSigilDungeonZoneInfoPrefix()
+        {
+            string prefix = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("ItemDungeonZoneInfo", StringComparison.CurrentCultureIgnoreCase))?.SzText ?? string.Empty;
+            prefix = ParserHelpers.RemoveTextStyling(prefix);
+            prefix = prefix.Replace("{s1}", string.Empty);
+            prefix = prefix.Replace("{s2}", string.Empty);
+            prefix = prefix.Trim();
+
+            return prefix;
+        }
+
+        private SigilInfo GetSigilInfoFromDungeonId(string fileName)
+        {
+            SigilInfo sigilInfo = new SigilInfo();
+
+            // e.g. World_DGN_Frac_AnicasClaim.stl.json
+            var jsonAsText = File.ReadAllText(fileName);
+            var localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            string name = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("Name", StringComparison.OrdinalIgnoreCase))?.SzText ?? "missing name";
+            string description = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("Desc", StringComparison.OrdinalIgnoreCase))?.SzText ?? "missing description";
+
+            sigilInfo.IdSno = localisation.SnoId.ToString();
+            sigilInfo.Name = name.Trim();
+            sigilInfo.Description = description;
+            sigilInfo.Type = "Dungeon";
+            sigilInfo.IsSeasonal = IsDungeonActive(Path.GetFileNameWithoutExtension(localisation.FileName));
+
+            return sigilInfo;
+        }
+
+        private SigilInfo GetSigilInfoFromAffixLocalisation(string fileName)
+        {
+            SigilInfo sigilInfo = new SigilInfo();
+
+            var jsonAsText = File.ReadAllText(fileName);
+            var localisation = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            string name = string.Empty;
+            string description = string.Empty;
+            if (fileName.Contains("_Positive_"))
+            {
+                name = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("AffixName", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                description = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("AffixDesc", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(description))
+                {
+                    description = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("AffixDesc_Legendary", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                }
+                sigilInfo.Type = "Positive";
+            }
+            else if (fileName.Contains("_Minor_"))
+            {
+                name = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("AffixName", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                description = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("AffixDesc_Legendary", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                sigilInfo.Type = "Minor";
+            }
+            else if (fileName.Contains("_Major_"))
+            {
+                name = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.Equals("AffixName", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                description = localisation.ArStrings.FirstOrDefault(s => s.SzLabel.StartsWith("AffixDesc", StringComparison.OrdinalIgnoreCase))?.SzText ?? string.Empty;
+                sigilInfo.Type = "Major";
+            }
+
+            sigilInfo.IdSno = localisation.SnoId.ToString();
+            sigilInfo.Name = name;
+            sigilInfo.Description = description;
+
+            return sigilInfo;
+        }
+
+        /// <summary>
+        /// Check for active seasonal dungeons
+        /// </summary>
+        /// <param name="dungeonName"></param>
+        /// <returns></returns>
+        bool IsDungeonActive(string dungeonName)
+        {
+            dungeonName = dungeonName.Replace("World_", string.Empty);
+
+            var dungeonEntry = _keyedDungeonTypesMeta.PtData[0].TEntries.FirstOrDefault(t => t.THeader.SzName.Equals("NightmareDungeon"));
+            if (dungeonEntry != null)
+            {
+                bool isSeasonal = dungeonEntry.ArDungeons.Any(d => d.Name.Equals(dungeonName, StringComparison.OrdinalIgnoreCase));
+                if (isSeasonal) return true;
+            }
+
+            return false;
+        }
+
+        public List<SigilInfo> GetSigils(string languageId)
+        {
+            return _sigilInfoDictionary[languageId];
+        }
+
+        private void SaveSigils(string languageId)
+        {
+            // Create export list without any duplicates
+            var sigilInfoList = _sigilInfoDictionary[languageId];
+            var sigilInfoListExport = new List<SigilInfo>();
+            foreach (var sigilInfo in sigilInfoList)
+            {
+                // Skip duplicates
+                if (sigilInfoListExport.Any(s => s.Name.Equals(sigilInfo.Name))) continue;
+
+                sigilInfoListExport.Add(sigilInfo);
+            }
+
+            string fileName = $"Data/Sigils.{languageId}.json";
             string path = Path.GetDirectoryName(fileName) ?? string.Empty;
             Directory.CreateDirectory(path);
 
             using FileStream stream = File.Create(fileName);
             var options = new JsonSerializerOptions { WriteIndented = true };
             options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
-            JsonSerializer.Serialize(stream, _sigilInfoList, options);
+            JsonSerializer.Serialize(stream, sigilInfoListExport, options);
         }
 
-        private void ValidateSigils()
+        private void ValidateSigils(string languageId)
         {
-            var duplicates = _sigilInfoList.GroupBy(a => a.Name).Where(a => a.Count() > 1);
-            if (duplicates.Any())
-            {
-                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Duplicates found!");
-
-                foreach (var group in duplicates)
-                {
-                    Console.WriteLine("Key: {0}", group.Key);
-                    foreach (var sigilInfo in group)
-                    {
-                        Debug.WriteLine($"{sigilInfo.IdName}: {sigilInfo.Name}");
-                    }
-                }
-            }
+            
         }
 
         #endregion
+
     }
 }

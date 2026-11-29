@@ -1,39 +1,37 @@
 ﻿using D4DataParser.Constants;
-using D4DataParser.Entities;
-using D4DataParser.Entities.D4Data;
-using D4DataParser.Mappings;
+using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
+using D4DataParser.Interfaces;
+using D4DataParser.Messages;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using System.Windows.Markup;
 
 namespace D4DataParser.Parsers
 {
     public class RuneParser
     {
-        private string _d4dataPath = string.Empty;
-        private string _language = string.Empty;
-        private List<string> _languages = new List<string>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
+
+        private string _languageId = string.Empty;
         private Dictionary<string, List<RuneInfo>> _runeInfoDictionary = new Dictionary<string, List<RuneInfo>>();
 
         // D4Data repo data
-        private Dictionary<int, string> _runeDictionary = new Dictionary<int, string>();
+        private Dictionary<long, string> _runeDictionary = new();
 
         // Start of Constructors region
 
         #region Constructors
 
-        public RuneParser()
+        public RuneParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -48,7 +46,7 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
 
         #endregion
 
@@ -62,27 +60,6 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -93,37 +70,48 @@ namespace D4DataParser.Parsers
             _runeInfoDictionary.Clear();
 
             // Parse CoreTOC.dat.json -- Runes
-            string coreTOCPath = $"{_d4dataPath}json\\base\\CoreTOC.dat.json";
-            int affixIndex = 42;
+            string coreTOCPath = $"{GameDataJsonPath}\\base\\CoreTOC.dat.json";
+            int coreTocGroupIndex = 42;
             var jsonAsText = File.ReadAllText(coreTOCPath);
-            var coreTOCDictionary = System.Text.Json.JsonSerializer.Deserialize<Dictionary<int, Dictionary<int, string>>>(jsonAsText) ?? new Dictionary<int, Dictionary<int, string>>();
-            _runeDictionary = coreTOCDictionary.ContainsKey(affixIndex) ? coreTOCDictionary[affixIndex] : new Dictionary<int, string>();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (CoreTOC.dat.json - Runes): {watch.ElapsedMilliseconds - elapsedMs}");
+            var coreTocDictionary = System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ?? new Dictionary<long, Dictionary<long, string>>();
+            _runeDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex) ? coreTocDictionary[coreTocGroupIndex] : new Dictionary<long, string>();
 
-            foreach (var language in _languages)
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
             {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
+                if (language.IsEnabled)
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    ParseByLanguage(language);
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
+                    {
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})", false);
+                        ParseByLanguage(language.Id);
+                    }
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
                 }
             }
+
+            watch.Stop();
+            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            var elapsedMs = watch.ElapsedMilliseconds;
-
-            _language = language;
+            _languageId = languageId;
 
             // Initialise RuneInfo
             var runeInfoList = new List<RuneInfo>();
-            _runeInfoDictionary[language] = runeInfoList;
+            _runeInfoDictionary[languageId] = runeInfoList;
+
             foreach (var runeEntry in _runeDictionary)
             {
                 if (runeEntry.Value.StartsWith("Item_Rune_Condition", StringComparison.OrdinalIgnoreCase) ||
@@ -146,7 +134,7 @@ namespace D4DataParser.Parsers
             foreach (var runeInfo in runeInfoList)
             {
                 // Find localisation data
-                string directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
+                string directory = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\";
                 string fileNameLocalisation = $"{directory}{runeInfo.IdName}.stl.json";
 
                 string jsonAsText = string.Empty;
@@ -167,42 +155,31 @@ namespace D4DataParser.Parsers
                 var localisation = string.IsNullOrWhiteSpace(jsonAsText) ? null : JsonSerializer.Deserialize<Localisation>(jsonAsText);
                 if (localisation != null)
                 {
-                    var localisationName = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("Name", StringComparison.OrdinalIgnoreCase));
-                    var localisationRuneDescription = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("RuneDescription", StringComparison.OrdinalIgnoreCase));
-                    var localisationRuneOverflowBehavior = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("RuneOverflowBehavior", StringComparison.OrdinalIgnoreCase));
+                    var localisationName = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("Name", StringComparison.OrdinalIgnoreCase));
+                    var localisationRuneDescription = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("RuneDescription", StringComparison.OrdinalIgnoreCase));
+                    var localisationRuneOverflowBehavior = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("RuneOverflowBehavior", StringComparison.OrdinalIgnoreCase));
 
                     if (localisationName != null)
                     {
-                        runeInfo.Name = localisationName.szText;
-
-                        // Remove variant indicator from text.
-                        runeInfo.Name = runeInfo.Name.Contains("]") ? runeInfo.Name.Split(new char[] { '[', ']' }, StringSplitOptions.RemoveEmptyEntries)[1] : runeInfo.Name;
+                        runeInfo.Name = ParserHelpers.GetGenderTextFirst(localisationName.SzText);
                     }
 
                     if (localisationRuneDescription != null)
                     {
-                        runeInfo.Description = localisationRuneDescription.szText;
-                        runeInfo.RuneDescription = localisationRuneDescription.szText;
+                        runeInfo.Description = localisationRuneDescription.SzText;
+                        runeInfo.RuneDescription = localisationRuneDescription.SzText;
+
+                        runeInfo.Description = ParserHelpers.RemoveTextStyling(runeInfo.Description);
+                        runeInfo.Description = ParserHelpers.RemoveTextNumericValuePlaceholders(runeInfo.Description);
+                        runeInfo.Description = ParserHelpers.ApplyStringPlaceholderMappings(runeInfo.Description);
+                        runeInfo.DescriptionClean = ParserHelpers.CleanupDescription(runeInfo.Description);
                     }
 
                     if (localisationRuneOverflowBehavior != null)
                     {
-                        runeInfo.RuneOverflowBehavior = localisationRuneOverflowBehavior.szText;
+                        runeInfo.RuneOverflowBehavior = localisationRuneOverflowBehavior.SzText;
                     }
                 }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Update localisation): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Replace numeric value placeholders
-            ReplaceNumericValuePlaceholders();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Replace numeric value placeholders): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Set cleaned up description for fuzzy searches.
-            foreach (var runeInfo in runeInfoList)
-            {
-                SetCleanDescription(runeInfo);
             }
 
             // Sort
@@ -211,57 +188,13 @@ namespace D4DataParser.Parsers
                 return string.Compare(x.Name, y.Name, StringComparison.Ordinal);
             });
 
-            SaveRunes(language);
-            ValidateRunes(language);
-
-            watch.Stop();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Total): {watch.ElapsedMilliseconds}");
+            SaveRunes(languageId);
+            ValidateRunes(languageId);
         }
 
-        private void ReplaceNumericValuePlaceholders()
+        public List<RuneInfo> GetRunes(string languageId)
         {
-            var runeInfoList = _runeInfoDictionary[_language];
-
-            foreach (var rune in runeInfoList)
-            {
-                rune.Description = rune.Description.Replace("{c_gray}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_important}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_label}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_mythic}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_number}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_Number}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_RuneCondition}", string.Empty);
-                rune.Description = rune.Description.Replace("{C_RuneCondition}", string.Empty);
-                rune.Description = rune.Description.Replace("{c_RuneEffect}", string.Empty);
-                rune.Description = rune.Description.Replace("{/c}", string.Empty);
-                rune.Description = rune.Description.Replace("{/c]", string.Empty);
-                rune.Description = rune.Description.Replace("{u}", string.Empty);
-                rune.Description = rune.Description.Replace("{/u}", string.Empty);            
-
-                rune.Description = rune.Description.Replace("[100|%|]", "100%");
-                rune.Description = rune.Description.Replace("[2.5*10]", "25");
-                rune.Description = rune.Description.Replace("[6*5]", "30");
-                rune.Description = rune.Description.Replace("{s1}", "#");
-
-                foreach (var placeholder in StringPlaceholderMappings.StringPlaceholder)
-                {
-                    rune.Description = rune.Description.Replace(placeholder.Key, placeholder.Value);
-                }
-
-                // Localisation
-                rune.Name = rune.Name.Replace("[ms]", string.Empty);
-                rune.Description = rune.Description.Replace("[fs]", string.Empty);
-            }
-        }
-
-        private void SetCleanDescription(RuneInfo rune)
-        {
-            rune.DescriptionClean = rune.Description.Replace("+", string.Empty);
-            rune.DescriptionClean = rune.DescriptionClean.Replace("#", string.Empty);
-            rune.DescriptionClean = rune.DescriptionClean.Replace("%", string.Empty);
-            rune.DescriptionClean = rune.DescriptionClean.Replace("  ", " ");
-            rune.DescriptionClean = rune.DescriptionClean.Replace(" .", ".");
-            rune.DescriptionClean = rune.DescriptionClean.Trim();
+            return _runeInfoDictionary[languageId];
         }
 
         private void SaveRunes(string language)
@@ -298,10 +231,12 @@ namespace D4DataParser.Parsers
                     runeInfo.Description.Contains("|4"))
                 {
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {runeInfo.IdName}: missed formatting.");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: {runeInfo.IdName}: missed formatting.", false);
                 }
             }
         }
 
         #endregion
+
     }
 }

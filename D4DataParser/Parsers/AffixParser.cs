@@ -1,35 +1,36 @@
 ﻿using D4DataParser.Entities;
-using D4DataParser.Entities.D4Data;
+using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
 using D4DataParser.Helpers;
+using D4DataParser.Interfaces;
 using D4DataParser.Mappings;
+using D4DataParser.Messages;
+using D4DataParser.ViewModels.Entities;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using System.Windows;
 
 namespace D4DataParser.Parsers
 {
     public class AffixParser
     {
-        private string _d4dataPath = string.Empty;
-        private string _language = string.Empty;
-        private List<string> _languages = new List<string>();
-        private Dictionary<string, List<AffixInfo>> _affixInfoDictionary = new Dictionary<string, List<AffixInfo>>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
 
+        private Dictionary<string, List<AffixInfo>> _affixInfoDictionary = new Dictionary<string, List<AffixInfo>>();
+        private string _languageId = string.Empty;
+        
         // D4Data repo data
-        private Dictionary<int, string> _affixDictionary = new Dictionary<int, string>();
+        private Dictionary<long, string> _affixDictionary = new Dictionary<long, string>();
+        private Dictionary<long, List<string>> _skillTagDictionary = new Dictionary<long, List<string>>();
+        private Dictionary<long, string> _weaponTypeDictionary = new Dictionary<long, string>();
         private List<AffixMeta> _affixMetaJsonList = new List<AffixMeta>();
         private List<PowerMeta> _powerMetaJsonList = new List<PowerMeta>();
-        private List<RecipeMeta> _recipeMetaJsonList = new List<RecipeMeta>();        
-        private Dictionary<uint, List<string>> _skillTagDictionary = new Dictionary<uint, List<string>>();
-        private Dictionary<uint, string> _weaponTypeDictionary = new Dictionary<uint, string>();
+        private List<RecipeMeta> _recipeMetaJsonList = new List<RecipeMeta>();
         private Localisation _attributeDescriptions = new Localisation();
         private Localisation _frontEnd = new Localisation();
         private Localisation _itemRequirements = new Localisation();
@@ -42,10 +43,10 @@ namespace D4DataParser.Parsers
 
         #region Constructors
 
-        public AffixParser()
+        public AffixParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -60,7 +61,7 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
 
         #endregion
 
@@ -74,376 +75,168 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
-        public List<AffixInfo> GetAffixInfoByLanguage(string language)
-        {
-            if (_affixInfoDictionary.TryGetValue(language, out var affixInfoList))
-            {
-                return affixInfoList;
-            }
-            return new List<AffixInfo>();
-
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var elapsedMs = watch.ElapsedMilliseconds;
 
-            // Reset
-            _affixDictionary.Clear();
-            _affixMetaJsonList.Clear();
-            _affixInfoDictionary.Clear();
-            _powerMetaJsonList.Clear();
-            _skillTagDictionary.Clear();
+            // Register the parser converters
+            var options = new JsonSerializerOptions();
+            options.Converters.Add(new BoolConverter());
+            options.Converters.Add(new UIntConverter());
 
             // Parse CoreTOC.dat.json -- Affixes
-            string coreTOCPath = $"{_d4dataPath}json\\base\\CoreTOC.dat.json";
-            int affixIndex = 104;
+            string coreTOCPath = $"{GameDataJsonPath}\\base\\CoreTOC.dat.json";
+            int coreTocGroupIndex = 104;
             var jsonAsText = File.ReadAllText(coreTOCPath);
-            var coreTOCDictionary = System.Text.Json.JsonSerializer.Deserialize<Dictionary<int, Dictionary<int, string>>>(jsonAsText) ?? new Dictionary<int, Dictionary<int, string>>();
-            _affixDictionary = coreTOCDictionary.ContainsKey(affixIndex) ? coreTOCDictionary[affixIndex] : new Dictionary<int, string>();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (CoreTOC.dat.json - Affixes): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            var coreTocDictionary =
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ??
+                new Dictionary<long, Dictionary<long, string>>();
+            _affixDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex)
+                ? coreTocDictionary[coreTocGroupIndex]
+                : new Dictionary<long, string>();
 
             // Parse CoreTOC.dat.json -- WeaponTypes
-            int weaponTypeIndex = 116;
+            coreTocGroupIndex = 116;
             jsonAsText = File.ReadAllText(coreTOCPath);
-            var coreTOCDictionaryUInt = System.Text.Json.JsonSerializer.Deserialize<Dictionary<int, Dictionary<uint, string>>>(jsonAsText) ?? new Dictionary<int, Dictionary<uint, string>>();
-            _weaponTypeDictionary = coreTOCDictionaryUInt.ContainsKey(weaponTypeIndex) ? coreTOCDictionaryUInt[weaponTypeIndex] : new Dictionary<uint, string>();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (CoreTOC.dat.json - WeaponTypes): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            coreTocDictionary =
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ??
+                new Dictionary<long, Dictionary<long, string>>();
+            _weaponTypeDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex)
+                ? coreTocDictionary[coreTocGroupIndex]
+                : new Dictionary<long, string>();
 
-            // Parse .\d4data\json\base\meta\Affix\
+            // Parse .\base\meta\Affix\
             _affixMetaJsonList = new List<AffixMeta>();
-            var directory = $"{Path.GetDirectoryName(coreTOCPath)}\\meta\\Affix\\";
+            string directory = $"{GameDataJsonPath}\\base\\meta\\Affix\\";
             if (Directory.Exists(directory))
             {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 foreach (string fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var affixMetaJson = JsonSerializer.Deserialize<AffixMeta>(stream, options) ?? new AffixMeta();
-                            _affixMetaJsonList.Add(affixMetaJson);
-                        }
+                        var affixMetaJson = JsonSerializer.Deserialize<AffixMeta>(stream, options) ?? new AffixMeta();
+                        _affixMetaJsonList.Add(affixMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Affix folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            // Parse .\d4data\json\base\meta\Power\
-            directory = $"{Path.GetDirectoryName(coreTOCPath)}\\meta\\Power\\";
+            // Parse .\base\meta\Power\
+            _powerMetaJsonList = new List<PowerMeta>();
+            directory = $"{GameDataJsonPath}\\base\\meta\\Power\\";
             if (Directory.Exists(directory))
             {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 foreach (string fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            //options.Converters.Add(new IntConverter());
-
-                            var powerMetaJson = JsonSerializer.Deserialize<PowerMeta>(stream, options) ?? new PowerMeta();
-                            _powerMetaJsonList.Add(powerMetaJson);
-                        }
+                        var powerMetaJson = JsonSerializer.Deserialize<PowerMeta>(stream, options) ?? new PowerMeta();
+                        _powerMetaJsonList.Add(powerMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Power folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            // Parse .\d4data\json\base\meta\Recipe\
+            // Parse .\base\meta\Recipe\
             _recipeMetaJsonList = new List<RecipeMeta>();
-            directory = $"{Path.GetDirectoryName(coreTOCPath)}\\meta\\Recipe\\";
+            directory = $"{GameDataJsonPath}\\base\\meta\\Recipe\\";
             if (Directory.Exists(directory))
             {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 foreach (string fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var recipeMetaJson = JsonSerializer.Deserialize<RecipeMeta>(stream, options) ?? new RecipeMeta();
-                            _recipeMetaJsonList.Add(recipeMetaJson);
-                        }
+                        var recipeMetaJson = JsonSerializer.Deserialize<RecipeMeta>(stream, options) ?? new RecipeMeta();
+                        _recipeMetaJsonList.Add(recipeMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Recipe folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            // Parse ".\d4data\json\GBID.json"
-            string gbidPath = $"{_d4dataPath}json\\GBID.json";
-            int skillTagIndex = 56;
+            // Parse GBID.json -- Skill tags
+            string gbidPath = $"{GameDataJsonPath}\\GBID.json";
+            int gbidIndex = 56;
             jsonAsText = File.ReadAllText(gbidPath);
-            var gbidDictionary = System.Text.Json.JsonSerializer.Deserialize<Dictionary<int, Dictionary<uint, List<string>>>>(jsonAsText) ?? new Dictionary<int, Dictionary<uint, List<string>>>();
-            _skillTagDictionary = gbidDictionary[skillTagIndex];
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (GBID.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            var gbidDictionary =
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, List<string>>>>(jsonAsText) ??
+                new Dictionary<long, Dictionary<long, List<string>>>();
+            _skillTagDictionary = gbidDictionary.ContainsKey(gbidIndex)
+                ? gbidDictionary[gbidIndex]
+                : new Dictionary<long, List<string>>();
 
-            foreach (var language in _languages)
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
             {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
+                if (language.IsEnabled)
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    ParseByLanguage(language);
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
+                    {
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})",
+                            false);
+                        ParseByLanguage(language.Id);
+                    }
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
                 }
             }
+
+            watch.Stop();
+            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            var elapsedMs = watch.ElapsedMilliseconds;
-
-            _language = language;
-
-            // Reset
-            _attributeDescriptions = new Localisation();
-            _frontEnd = new Localisation();
-            _itemRequirements = new Localisation();
-            _necromancerArmy = new Localisation();
-            _skillTagNames = new Localisation();
-            _skillTags = new Localisation();
-            _uiToolTips = new Localisation();
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\AttributeDescriptions.stl.json"
-            var directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}AttributeDescriptions.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _attributeDescriptions = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (AttributeDescriptions.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\FrontEnd.stl.json"
-            directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}FrontEnd.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _frontEnd = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (FrontEnd.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\ItemRequirements.stl.json"
-            directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}ItemRequirements.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _itemRequirements = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (ItemRequirements.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\NecromancerArmy.stl.json"
-            directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}NecromancerArmy.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _necromancerArmy = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (NecromancerArmy.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\SkillTagNames.stl.json"
-            directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}SkillTagNames.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _skillTagNames = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (SkillTagNames.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\SkillTags.stl.json"
-            directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}SkillTags.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _skillTags = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (SkillTags.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Parse ".\d4data\json\{language}_Text\meta\StringList\UIToolTips.stl.json"
-            directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-            if (Directory.Exists(directory))
-            {
-                string fileName = $"{directory}UIToolTips.stl.json";
-                using (FileStream? stream = File.OpenRead(fileName))
-                {
-                    if (stream != null)
-                    {
-                        // create the options
-                        var options = new JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        };
-                        // register the converter
-                        //options.Converters.Add(new BoolConverter());
-                        //options.Converters.Add(new IntConverter());
-
-                        _uiToolTips = JsonSerializer.Deserialize<Localisation>(stream, options) ?? new Localisation();
-                    }
-                }
-            }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (UIToolTips.stl.json): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            _languageId = languageId;
 
             // Initialise AffixInfo
             var affixInfoList = new List<AffixInfo>();
-            _affixInfoDictionary[language] = affixInfoList;
+            _affixInfoDictionary[languageId] = affixInfoList;
+
+            // Parse "AttributeDescriptions.stl.json"
+            string directory = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\";
+            string jsonAsText = File.ReadAllText($"{directory}AttributeDescriptions.stl.json");
+            _attributeDescriptions = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // Parse "FrontEnd.stl.json"
+            jsonAsText = File.ReadAllText($"{directory}FrontEnd.stl.json");
+            _frontEnd = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // Parse "ItemRequirements.stl.json"
+            jsonAsText = File.ReadAllText($"{directory}ItemRequirements.stl.json");
+            _itemRequirements = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // Parse "NecromancerArmy.stl.json"
+            jsonAsText = File.ReadAllText($"{directory}NecromancerArmy.stl.json");
+            _necromancerArmy = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // Parse "SkillTagNames.stl.json"
+            jsonAsText = File.ReadAllText($"{directory}SkillTagNames.stl.json");
+            _skillTagNames = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // Parse "SkillTags.stl.json"
+            jsonAsText = File.ReadAllText($"{directory}SkillTags.stl.json");
+            _skillTags = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
+            // Parse "UIToolTips.stl.json"
+            jsonAsText = File.ReadAllText($"{directory}UIToolTips.stl.json");
+            _uiToolTips = System.Text.Json.JsonSerializer.Deserialize<Localisation>(jsonAsText) ?? new Localisation();
+
             foreach (var affixEntry in _affixDictionary)
             {
-                var affixMeta = _affixMetaJsonList.FirstOrDefault(affix => affix.__snoID__ == affixEntry.Key);
+                var affixMeta = _affixMetaJsonList.FirstOrDefault(affix => affix.SnoId == affixEntry.Key);
                 if (affixMeta != null)
                 {
                     affixInfoList.Add(new AffixInfo
@@ -455,11 +248,9 @@ namespace D4DataParser.Parsers
                 else
                 {
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Missing affix meta. ({affixEntry.Key}) {affixEntry.Value}");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Missing affix meta. ({affixEntry.Key}) {affixEntry.Value}", false);
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Current affix count: {affixInfoList.Count}");
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Initialise AffixInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Update AffixInfo
             // - eAffixType
@@ -472,17 +263,17 @@ namespace D4DataParser.Parsers
             // - ptItemAffixAttributes
             foreach (var affixInfo in affixInfoList)
             {
-                var affixMeta = _affixMetaJsonList.FirstOrDefault(affix => affix.__snoID__.ToString().Equals(affixInfo.IdSno));
+                var affixMeta = _affixMetaJsonList.FirstOrDefault(affix => affix.SnoId.ToString().Equals(affixInfo.IdSno));
                 if (affixMeta != null)
                 {
-                    affixInfo.AffixType = affixMeta.eAffixType;
-                    affixInfo.Category = affixMeta.eCategory;
-                    affixInfo.Flags = affixMeta.dwFlags;
-                    affixInfo.IsTemperingAvailable = affixMeta.bIsTemperedAffix != 0;
-                    affixInfo.MagicType = affixMeta.eMagicType;
+                    affixInfo.AffixType = affixMeta.EAffixType;
+                    affixInfo.Category = affixMeta.ECategory;
+                    affixInfo.Flags = affixMeta.DwFlags;
+                    affixInfo.IsTemperingAvailable = affixMeta.IsTemperedAffix != 0;
+                    affixInfo.MagicType = affixMeta.EMagicType;
 
-                    affixInfo.AllowedForPlayerClass = affixMeta.fAllowedForPlayerClass ?? new List<int>();
-                    affixInfo.AllowedItemLabels = affixMeta.arAllowedItemLabels ?? new List<int>();
+                    affixInfo.AllowedForPlayerClass = affixMeta.AllowedForPlayerClass ?? new List<int>();
+                    affixInfo.AllowedItemLabels = affixMeta.ArAllowedItemLabels ?? new List<int>();
 
                     // Bug - Fix sorc affixes
                     if (affixInfo.IdName.Contains("_Sorc_", StringComparison.OrdinalIgnoreCase))
@@ -496,17 +287,17 @@ namespace D4DataParser.Parsers
                         affixInfo.AllowedForPlayerClass = new List<int> { 0, 0, 0, 0, 1, 0, 0, 0 };
                     }
 
-                    var itemAffixAttributes = affixMeta.ptItemAffixAttributes ?? new List<PtItemAffixAttribute>();
+                    var itemAffixAttributes = affixMeta.PtItemAffixAttributes ?? new List<PtItemAffixAttribute>();
                     foreach (var itemAffixAttribute in itemAffixAttributes)
                     {
-                        string localisationId = itemAffixAttribute.tAttribute.__eAttribute_name__ ?? string.Empty;
+                        string localisationId = itemAffixAttribute.TAttribute.EAttributeName ?? string.Empty;
                         if (string.IsNullOrWhiteSpace(localisationId)) continue;
 
                         affixInfo.AffixAttributes.Add(new AffixAttribute
                         {
-                            LocalisationId = itemAffixAttribute.tAttribute.__eAttribute_name__ ?? string.Empty,
-                            LocalisationParameter = itemAffixAttribute.tAttribute.nParam,
-                            LocalisationAttributeFormulaValue = itemAffixAttribute?.tAttribute?.szAttributeFormula?.value ?? string.Empty
+                            LocalisationId = itemAffixAttribute.TAttribute.EAttributeName ?? string.Empty,
+                            LocalisationParameter = itemAffixAttribute.TAttribute.NParam,
+                            LocalisationAttributeFormulaValue = itemAffixAttribute?.TAttribute?.SzAttributeFormula?.Value ?? string.Empty
                         });
                     }
 
@@ -516,8 +307,6 @@ namespace D4DataParser.Parsers
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Update AffixInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Cleanup affixes
             // - Remove aspects
@@ -532,13 +321,11 @@ namespace D4DataParser.Parsers
             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Current affix count: {affixInfoList.Count}");
             affixInfoList.RemoveAll(a => a.IdName.Contains("_Resistance_", StringComparison.OrdinalIgnoreCase) && a.IdName.Contains("_Dual_", StringComparison.OrdinalIgnoreCase));
             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Current affix count: {affixInfoList.Count}");
-            
-            // S12_AprilFools negative intelligence affix.
+
+            // Cleanup affixes
+            // - Remove S12_AprilFools negative intelligence affix.
             affixInfoList.RemoveAll(a => a.IdName.Equals("2HStaff_Unique_AF_001_Int_Decrease", StringComparison.OrdinalIgnoreCase));
             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Current affix count: {affixInfoList.Count}");
-            
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Cleanup AffixInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Update localisation ids
             // - Replace with sub localisation id when available.
@@ -546,7 +333,7 @@ namespace D4DataParser.Parsers
             {
                 foreach (var affixAttributes in affixInfo.AffixAttributes)
                 {
-                    if (_attributeDescriptions.arStrings.Any(a => a.szLabel.StartsWith($"{affixAttributes.LocalisationId}#")))
+                    if (_attributeDescriptions.ArStrings.Any(a => a.SzLabel.StartsWith($"{affixAttributes.LocalisationId}#")))
                     {
                         uint subSno = affixAttributes.LocalisationParameter;
                         string subLocalisationId = string.Empty;
@@ -592,76 +379,42 @@ namespace D4DataParser.Parsers
                             string subId = LocalisationMappings.Resistance[affixAttributes.LocalisationParameter];
                             subLocalisationId = $"{affixAttributes.LocalisationId}#{subId}";
                         }
-                        else if (affixAttributes.LocalisationId.Equals("Damage_Percent_Bonus_Against_Dot_Type"))
+                        else if (affixAttributes.LocalisationId.Equals("Damage_Percent_Bonus_Against_Dot_Type") ||
+                                 affixAttributes.LocalisationId.Equals("Damage_Percent_Reduction_From_Dotted_Enemy") ||
+                                 affixAttributes.LocalisationId.Equals("DOT_DPS_Bonus_Percent_Per_Damage_Type") ||
+                                 affixAttributes.LocalisationId.Equals("LuckyHit_DoT") ||
+                                 affixAttributes.LocalisationId.Equals("Global_LuckyHit_DoT") ||
+                                 affixAttributes.LocalisationId.Equals("Global_Damage_to_Monster_Family"))
                         {
-                            string subId = GetDamagePercentBonusAgainstDotType(subSno);
+                            string subId = GetDamageTypeSubId(subSno);
                             if (!string.IsNullOrWhiteSpace(subId))
                             {
                                 subLocalisationId = $"{affixAttributes.LocalisationId}#{subId}";
                             }
-                        }
-                        else if (affixAttributes.LocalisationId.Equals("Damage_Percent_Reduction_From_Dotted_Enemy"))
-                        {
-                            string subId = GetDamagePercentReductionFromDottedEnemy(subSno);
-                            if (!string.IsNullOrWhiteSpace(subId))
-                            {
-                                subLocalisationId = $"{affixAttributes.LocalisationId}#{subId}";
-                            }
-                        }
-                        else if (affixAttributes.LocalisationId.Equals("DOT_DPS_Bonus_Percent_Per_Damage_Type"))
-                        {
-                            string subId = GetDOTDPSBonusPercentPerDamageType(subSno);
-                            if (!string.IsNullOrWhiteSpace(subId))
-                            {
-                                subLocalisationId = $"{affixAttributes.LocalisationId}#{subId}";
-                            }
-                        }
-                        else if (affixAttributes.LocalisationId.Equals("LuckyHit_DoT") ||
-                            affixAttributes.LocalisationId.Equals("Global_LuckyHit_DoT"))
-                        {
-                            string subId = GetLuckyHitDoT(subSno);
-                            if (!string.IsNullOrWhiteSpace(subId))
-                            {
-                                subLocalisationId = $"{affixAttributes.LocalisationId}#{subId}";
-                            }
-                        }
-                        else if (affixAttributes.LocalisationId.Equals("Global_Damage_to_Monster_Family"))
-                        {
-                            string subId = GetDamageToMonsterFamily(subSno);
-                            if (!string.IsNullOrWhiteSpace(subId))
-                            {
-                                subLocalisationId = $"{affixAttributes.LocalisationId}#{subId}";
-                            }
-                            else
-                            {
-                                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Sub localisation data available but subSno unknown. ({affixAttributes.LocalisationId}: {subSno})");
-                            }
-                        }
-                        else
-                        {
-                            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Sub localisation data available but rules not set. ({affixAttributes.LocalisationId})");
-                            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {affixInfo.IdName}: {affixAttributes.LocalisationParameter}");
-
-                            var subLocalisations = _attributeDescriptions.arStrings.FindAll(a => a.szLabel.StartsWith($"{affixAttributes.LocalisationId}#"));
-                            foreach (var subLocalisation in subLocalisations)
-                            {
-                                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {subLocalisation.szLabel}");
-                            }
-
-
-                            throw new NotImplementedException();
                         }
 
-                        if (!string.IsNullOrWhiteSpace(subLocalisationId) && _attributeDescriptions.arStrings.Any(a => a.szLabel.Equals(subLocalisationId)))
+                        if (!string.IsNullOrWhiteSpace(subLocalisationId) && _attributeDescriptions.ArStrings.Any(a => a.SzLabel.Equals(subLocalisationId)))
                         {
                             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Replaced {affixAttributes.LocalisationId} with {subLocalisationId}");
                             affixAttributes.LocalisationId = subLocalisationId;
                         }
+                        else if (string.IsNullOrWhiteSpace(subLocalisationId))
+                        {
+                            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Sub localisation data available but rules not set. ({affixAttributes.LocalisationId})");
+                            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {affixInfo.IdName}: {affixAttributes.LocalisationParameter}");
+                            BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Sub localisation data available but rules not set. ({affixAttributes.LocalisationId})", false);
+                            BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: {affixInfo.IdName}: {affixAttributes.LocalisationParameter}", false);
+
+                            var subLocalisations = _attributeDescriptions.ArStrings.FindAll(a => a.SzLabel.StartsWith($"{affixAttributes.LocalisationId}#"));
+                            foreach (var subLocalisation in subLocalisations)
+                            {
+                                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {subLocalisation.SzLabel}");
+                                BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: {subLocalisation.SzLabel}", false);
+                            }
+                        }
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Update localisation ids): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Update localisation ids
             // - Replace renamed / combined localisation id
@@ -699,23 +452,22 @@ namespace D4DataParser.Parsers
                     if (affixAttributes.LocalisationId.Equals("On_Hit_Damage_Bonus_Duration")) affixAttributes.LocalisationId = "On_Hit_Damage_Bonus_Combined";
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Update missing localisation ids): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Update localisation
             foreach (var affixInfo in affixInfoList)
             {
                 foreach (var affixAttribute in affixInfo.AffixAttributes)
                 {
-                    var affixLoc = _attributeDescriptions.arStrings.FirstOrDefault(a => a.szLabel.Equals(affixAttribute.LocalisationId, StringComparison.OrdinalIgnoreCase));
+                    var affixLoc = _attributeDescriptions.ArStrings.FirstOrDefault(a => a.SzLabel.Equals(affixAttribute.LocalisationId, StringComparison.OrdinalIgnoreCase));
                     if (affixLoc == null)
                     {
                         Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: ({affixInfo.IdName}) Localisation id {affixAttribute.LocalisationId} not found.");
+                        BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: ({affixInfo.IdName}) Localisation id {affixAttribute.LocalisationId} not found.", false);
                         continue;
                     }
 
-                    string localisationId = affixLoc.szLabel;
-                    string localisation = affixLoc.szText;
+                    string localisationId = affixLoc.SzLabel;
+                    string localisation = affixLoc.SzText;
 
                     affixAttribute.Localisation = localisation;
                     if (string.IsNullOrWhiteSpace(affixInfo.Description) || !affixInfo.Description.Equals(localisation))
@@ -723,21 +475,16 @@ namespace D4DataParser.Parsers
                         affixInfo.Description += localisation;
                     }
                 }
+
+                affixInfo.Description = ParserHelpers.RemoveTextStyling(affixInfo.Description);
+                affixInfo.Description = ParserHelpers.ReplaceNumericPlaceholders(affixInfo.Description);
+                affixInfo.Description = ParserHelpers.ApplyStringPlaceholderMappings(affixInfo.Description);
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Update localisation): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Cleanup affixes
             // - Remove all affixes with missing localisation
             affixInfoList.RemoveAll(a => string.IsNullOrWhiteSpace(a.Description));
             Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Current affix count: {affixInfoList.Count}");
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Cleanup AffixInfo): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Replace numeric value placeholders
-            ReplaceNumericValuePlaceholders();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Replace numeric value placeholders): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
             // Fill in value placeholders
             foreach (var affixInfo in affixInfoList)
@@ -782,7 +529,6 @@ namespace D4DataParser.Parsers
                         affixAttribute.LocalisationId.Equals("Talent_Rank_Bonus"))
                     {
                         ReplaceSkillPlaceholders(affixInfo, i);
-                        SetClassRestriction(affixInfo);
                     }
                     else if (affixAttribute.LocalisationId.Equals("AoE_Size_Bonus_Per_Skill_Tag") ||
                         affixAttribute.LocalisationId.Equals("Attack_Speed_Percent_Bonus_Per_Skill_Tag") ||
@@ -868,16 +614,11 @@ namespace D4DataParser.Parsers
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Fill in value placeholders): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
-
-            // Replace numeric value placeholders - Post process
-            ReplaceNumericValuePlaceholdersPost();
 
             // Set cleaned up description for fuzzy searches.
             foreach (var affixInfo in affixInfoList)
             {
-                SetCleanDescription(affixInfo);
+                affixInfo.DescriptionClean = ParserHelpers.CleanupDescription(affixInfo.Description);
             }
 
             // Sort
@@ -952,73 +693,40 @@ namespace D4DataParser.Parsers
             //  - Tuning prisms
             UpdateAffixInfoWithTuningPrisms(affixInfoList);
 
-            SaveAffixes(language);
-            ValidateAffixes(language);
-
-            watch.Stop();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Total): {watch.ElapsedMilliseconds}");
-        }        
-
-        private string GetDamagePercentBonusAgainstDotType(uint sno)
-        {
-            //Damage_Percent_Bonus_Against_Dot_Type
-            //Damage_Percent_Bonus_Against_Dot_Type#Shadow
-
-            string type = string.Empty;
-            switch (sno)
-            {
-                // 0, 1, 4 not defined.
-                case 5:
-                    type = "Shadow";
-                    break;
-            }
-            return type;
+            SaveAffixes(languageId);
+            ValidateAffixes(languageId);
         }
 
-        private string GetDamagePercentReductionFromDottedEnemy(uint sno)
+        public List<AffixInfo> GetAffixes(string languageId)
         {
-            //Damage_Percent_Reduction_From_Dotted_Enemy
-            //Damage_Percent_Reduction_From_Dotted_Enemy#Shadow
-
-            string type = string.Empty;
-            switch (sno)
-            {
-                // 0, 1, 4 not defined.
-                case 5:
-                    type = "Shadow";
-                    break;
-            }
-            return type;
+            return _affixInfoDictionary[languageId];
         }
 
-        private string GetDOTDPSBonusPercentPerDamageType(uint sno)
+        private string GetPowerId(uint sno)
         {
-            //DOT_DPS_Bonus_Percent_Per_Damage_Type
-            //DOT_DPS_Bonus_Percent_Per_Damage_Type#Fire
-            //DOT_DPS_Bonus_Percent_Per_Damage_Type#Physical
-            //DOT_DPS_Bonus_Percent_Per_Damage_Type#Poison
-            //DOT_DPS_Bonus_Percent_Per_Damage_Type#Shadow
-
-            string type = string.Empty;
-            switch (sno)
+            var powerMeta = _powerMetaJsonList.FirstOrDefault(p => p.SnoId == sno);
+            if (powerMeta == null)
             {
-                case 0:
-                    type = "Physical";
-                    break;
-                case 1:
-                    type = "Fire";
-                    break;
-                case 4:
-                    type = "Poison";
-                    break;
-                case 5:
-                    type = "Shadow";
-                    break;
+                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: power id {sno} not found.");
+                BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: power id {sno} not found.", false);
+                return string.Empty;
             }
-            return type;
+
+            string fileName = powerMeta.FileName;
+            return Path.GetFileNameWithoutExtension(fileName);
         }
 
-        private string GetDamageToMonsterFamily(uint sno)
+        private string GetSkillTagId(uint sno)
+        {
+            return _skillTagDictionary[sno][0];
+        }
+
+        private string GetWeaponId(uint sno)
+        {
+            return _weaponTypeDictionary[sno];
+        }
+
+        private string GetDamageTypeSubId(uint sno)
         {
             string type = string.Empty;
             switch (sno)
@@ -1042,199 +750,11 @@ namespace D4DataParser.Parsers
             return type;
         }
 
-        private string GetLuckyHitDoT(uint sno)
-        {
-            //LuckyHit_DoT
-            //LuckyHit_DoT#Fire
-            //LuckyHit_DoT#Physical
-            //LuckyHit_DoT#Poison - Currently Poison is the only one in use.
-            //LuckyHit_DoT#Shadow
-
-            string type = string.Empty;
-            switch (sno)
-            {               
-                case 0:
-                    type = "Physical";
-                    break;
-                case 1:
-                    type = "Fire";
-                    break;
-                case 4:
-                    type = "Poison";
-                    break;
-                case 5:
-                    type = "Shadow";
-                    break;                                    
-            }
-            return type;
-        }
-
-        private string GetPowerId(uint sno)
-        {
-            var powerMeta = _powerMetaJsonList.FirstOrDefault(p => p.__snoID__ == sno);
-            if (powerMeta == null)
-            {
-                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: power id {sno} not found.");
-                return string.Empty;
-            }
-            else
-            {
-                string fileName = powerMeta.__fileName__;
-                return Path.GetFileNameWithoutExtension(fileName);
-            }
-        }
-
-        private string GetSkillTagId(uint sno)
-        {
-            return _skillTagDictionary[sno][0];
-        }
-
-        private string GetWeaponId(uint sno)
-        {
-            return _weaponTypeDictionary[sno];
-        }
-
-        private void SetClassRestriction(AffixInfo affix)
-        {
-            int classCount = affix.AllowedForPlayerClass.Count(c => c == 1);
-            uint classIndex = (uint)affix.AllowedForPlayerClass.IndexOf(1);
-
-            var classLoc = _attributeDescriptions.arStrings.FirstOrDefault(a => a.szLabel.Equals(LocalisationMappings.ClassRestrictions[classIndex], StringComparison.OrdinalIgnoreCase));
-            if (classLoc == null || classCount != 1) return;
-
-            affix.ClassRestriction = classLoc.szText;
-
-            if (classIndex == 5)
-            {
-                // Spiritborn workaround
-                var classParamLoc = _frontEnd.arStrings.FirstOrDefault(a => a.szLabel.Equals("SpiritbornTitle", StringComparison.OrdinalIgnoreCase));
-                if (classParamLoc == null) return;
-
-                affix.ClassRestriction = affix.ClassRestriction.Replace("{s1}", classParamLoc.szText);
-            }
-            else if (classIndex == 6)
-            {
-                // Paladin workaround
-                var classParamLoc = _frontEnd.arStrings.FirstOrDefault(a => a.szLabel.Equals("PaladinTitle", StringComparison.OrdinalIgnoreCase));
-                if (classParamLoc == null) return;
-
-                affix.ClassRestriction = affix.ClassRestriction.Replace("{s1}", classParamLoc.szText);
-            }
-            else if (classIndex == 7)
-            {
-                // Warlock workaround
-                var classParamLoc = _frontEnd.arStrings.FirstOrDefault(a => a.szLabel.Equals("WarlockTitle", StringComparison.OrdinalIgnoreCase));
-                if (classParamLoc == null) return;
-
-                affix.ClassRestriction = affix.ClassRestriction.Replace("{s1}", classParamLoc.szText);
-            }
-        }
-
-        private void SetCleanDescription(AffixInfo affix)
-        {
-            affix.DescriptionClean = affix.Description.Replace("+", string.Empty);
-            affix.DescriptionClean = affix.DescriptionClean.Replace("#", string.Empty);
-            affix.DescriptionClean = affix.DescriptionClean.Replace("%", string.Empty);
-            affix.DescriptionClean = affix.DescriptionClean.Replace("  ", " ");
-            affix.DescriptionClean = affix.DescriptionClean.Replace(" .", ".");
-            affix.DescriptionClean = affix.DescriptionClean.Trim();
-
-            // Note: Class restriction text removed from affixes in season 7
-            // Append class restriction
-            //if (!string.IsNullOrEmpty(affix.ClassRestriction))
-            //{
-            //    affix.DescriptionClean += $" {affix.ClassRestriction}";
-            //}
-        }
-
-        private void ReplaceNumericValuePlaceholders()
-        {
-            var affixInfoList = _affixInfoDictionary[_language];
-
-            foreach (var affix in affixInfoList)
-            {
-                // Note: https://regex101.com/
-
-                //string pattern = @"\[(.*?%+?.*?)\]";
-                //affix.Description = Regex.Replace(affix.Description, pattern, "#%");
-
-                //pattern = @"\[(.*?)\]";
-                //affix.Description = Regex.Replace(affix.Description, pattern, "#");
-
-                string pattern = @"\[([^%]+?)\]";
-                affix.Description = Regex.Replace(affix.Description, pattern, "#");
-
-                pattern = @"\[(.+?)\]";
-                affix.Description = Regex.Replace(affix.Description, pattern, "#%");
-
-                /*affix.Description = affix.Description.Replace("[{VALUE}]", "#");
-                affix.Description = affix.Description.Replace("[{VALUE}|1|]", "#");
-                affix.Description = affix.Description.Replace("[{VALUE}|~|]", "#");
-                affix.Description = affix.Description.Replace("[{VALUE2}]", "#");
-                affix.Description = affix.Description.Replace("[{VALUE2}|~|]", "#");
-                affix.Description = affix.Description.Replace("[{vALUE2}|%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE}*100|%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE}*100|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE}*100}|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{vALUE}*100|%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE} * 100|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{vALUE} * 100|%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE1}*100|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE2} * 100|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{VALUE2}*100|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{vALUE2}*100|1%|]", "#%");
-                affix.Description = affix.Description.Replace("[{vALUE2}*100|%|]", "#%");*/
-
-                // Missed by regex
-                affix.Description = affix.Description.Replace("+{VALUE1}", "+#");
-                affix.Description = affix.Description.Replace("{VALUE2}", "#");
-                affix.Description = affix.Description.Replace("+{VALUE2}", "+#");
-                affix.Description = affix.Description.Replace("+{vALUE2}", "+#");
-                affix.Description = affix.Description.Replace("{s1}", "#");
-                affix.Description = affix.Description.Replace("{s2}", "#");
-
-                affix.Description = affix.Description.Replace("{icon:bullet}", string.Empty);
-                affix.Description = affix.Description.Replace("{c_important}", string.Empty);
-                affix.Description = affix.Description.Replace("{c_label}", string.Empty);
-                affix.Description = affix.Description.Replace("{c_legendary}", string.Empty);
-                affix.Description = affix.Description.Replace("{c_mythic}", string.Empty);               
-                affix.Description = affix.Description.Replace("{c_number}", string.Empty);
-                affix.Description = affix.Description.Replace("{c:FFf74444}", string.Empty);
-                affix.Description = affix.Description.Replace("{/c}", string.Empty);
-                affix.Description = affix.Description.Replace("{d}", " ");
-                affix.Description = affix.Description.Replace("{u}", string.Empty);
-                affix.Description = affix.Description.Replace("{/u}", string.Empty);
-                affix.Description = affix.Description.Replace("{i}", string.Empty);
-                affix.Description = affix.Description.Replace("{/i}", string.Empty);                
-
-                // Prefix found in frFR
-                affix.Description = affix.Description.Replace("|2", string.Empty);
-
-                foreach (var placeholder in StringPlaceholderMappings.StringPlaceholder)
-                {
-                    affix.Description = affix.Description.Replace(placeholder.Key, placeholder.Value);
-                }
-            }
-        }
-
-        private void ReplaceNumericValuePlaceholdersPost()
-        {
-            var affixInfoList = _affixInfoDictionary[_language];
-
-            foreach (var affix in affixInfoList)
-            {
-                foreach (var placeholder in StringPlaceholderMappings.StringPlaceholder)
-                {
-                    affix.Description = affix.Description.Replace(placeholder.Key, placeholder.Value);
-                }
-            }
-        }
-
         private void ReplaceAttributeFormulaValue(AffixInfo affix)
         {
             for (int i = 0; i < affix.AffixAttributes.Count; i++)
             {
-                affix.Description = affix.Description.Replace($"{{VALUE{i+1}}}", affix.AffixAttributes[i].LocalisationAttributeFormulaValue);
+                affix.Description = affix.Description.Replace($"{{VALUE{i + 1}}}", affix.AffixAttributes[i].LocalisationAttributeFormulaValue);
             }
         }
 
@@ -1242,10 +762,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.CrowdControlTypes[affixAttribute.LocalisationParameter];
-            var crowdControlTypeInfo = _uiToolTips.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var crowdControlTypeInfo = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (crowdControlTypeInfo != null)
             {
-                string crowdControl = crowdControlTypeInfo.szText;
+                string crowdControl = crowdControlTypeInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", crowdControl);
             }
             else
@@ -1258,10 +778,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.CrowdControlledTypes[affixAttribute.LocalisationParameter];
-            var crowdControlTypeInfo = _uiToolTips.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var crowdControlTypeInfo = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (crowdControlTypeInfo != null)
             {
-                string crowdControl = crowdControlTypeInfo.szText;
+                string crowdControl = crowdControlTypeInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", crowdControl);
             }
             else
@@ -1274,10 +794,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.DamageTypes[affixAttribute.LocalisationParameter];
-            var damageTypeInfo = _uiToolTips.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var damageTypeInfo = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (damageTypeInfo != null)
             {
-                string resource = damageTypeInfo.szText;
+                string resource = damageTypeInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", resource, StringComparison.OrdinalIgnoreCase);
             }
             else
@@ -1290,10 +810,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.DotTypes[affixAttribute.LocalisationParameter];
-            var dotTypeInfo = _uiToolTips.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var dotTypeInfo = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (dotTypeInfo != null)
             {
-                string dotType = dotTypeInfo.szText;
+                string dotType = dotTypeInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", dotType);
             }
             else
@@ -1306,10 +826,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.NecroPetNames[affixAttribute.LocalisationParameter];
-            var petTypeInfo = _necromancerArmy.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var petTypeInfo = _necromancerArmy.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (petTypeInfo != null)
             {
-                string petType = petTypeInfo.szText;
+                string petType = petTypeInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", petType);
             }
             else
@@ -1322,10 +842,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.Resources[affixAttribute.LocalisationParameter];
-            var resourceInfo = _skillTags.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var resourceInfo = _skillTags.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (resourceInfo != null)
             {
-                string resource = resourceInfo.szText;
+                string resource = resourceInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", resource);
             }
             else
@@ -1338,10 +858,10 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = LocalisationMappings.ShapeshiftForms[affixAttribute.LocalisationParameter];
-            var shapeshiftFormInfo = _uiToolTips.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var shapeshiftFormInfo = _uiToolTips.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (shapeshiftFormInfo != null)
             {
-                string shapeshiftForm = shapeshiftFormInfo.szText;
+                string shapeshiftForm = shapeshiftFormInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", shapeshiftForm);
             }
             else
@@ -1355,7 +875,7 @@ namespace D4DataParser.Parsers
             if (!affix.Description.Contains("{") && !affix.Description.Contains("}")) return;
 
             var affixAttribute = affix.AffixAttributes[index];
-            var powerMeta = _powerMetaJsonList.FirstOrDefault(p => p.__snoID__ == affixAttribute.LocalisationParameter);
+            var powerMeta = _powerMetaJsonList.FirstOrDefault(p => p.SnoId == affixAttribute.LocalisationParameter);
             if (powerMeta == null)
             {
                 Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: power id {affixAttribute.LocalisationParameter} not found.");
@@ -1363,8 +883,8 @@ namespace D4DataParser.Parsers
             else
             {
                 // Read power localisation
-                string directory = $"{_d4dataPath}json\\{_language}_Text\\meta\\StringList\\";
-                string fileName = powerMeta.__fileName__;
+                string directory = $"{GameDataJsonPath}\\{_languageId}_Text\\meta\\StringList\\";
+                string fileName = powerMeta.FileName;
                 string fileNameLocalisation = $"{directory}Power_{Path.GetFileNameWithoutExtension(fileName)}.stl.json";
                 if (File.Exists(fileNameLocalisation))
                 {
@@ -1372,10 +892,10 @@ namespace D4DataParser.Parsers
                     var localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
                     if (localisation != null)
                     {
-                        var skillInfo = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("name"));
+                        var skillInfo = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("name"));
                         if (skillInfo != null)
                         {
-                            string skill = skillInfo.szText;
+                            string skill = skillInfo.SzText;
                             affix.Description = affix.Description.Replace("{VALUE1}", skill).Replace("{vALUE1}", skill);
                         }
                     }
@@ -1383,6 +903,7 @@ namespace D4DataParser.Parsers
                 else
                 {
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Power_{Path.GetFileNameWithoutExtension(fileName)}.stl.json not found.");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Power_{Path.GetFileNameWithoutExtension(fileName)}.stl.json not found.", false);
                 }
             }
         }
@@ -1392,10 +913,10 @@ namespace D4DataParser.Parsers
             var affixAttribute = affix.AffixAttributes[index];
             string skillCategory = _skillTagDictionary[affixAttribute.LocalisationParameter][0];
             string localisationParameterAsString = $"{skillCategory}_TagName";
-            var skillCategoryInfo = _skillTags.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var skillCategoryInfo = _skillTags.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (skillCategoryInfo != null)
             {
-                string skillCategoryLocalisation = skillCategoryInfo.szText;
+                string skillCategoryLocalisation = skillCategoryInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", skillCategoryLocalisation);
             }
             else
@@ -1408,38 +929,16 @@ namespace D4DataParser.Parsers
         {
             var affixAttribute = affix.AffixAttributes[index];
             string localisationParameterAsString = _weaponTypeDictionary[affixAttribute.LocalisationParameter];
-            var weaponTypeInfo = _itemRequirements.arStrings.FirstOrDefault(l => l.szLabel.Equals(localisationParameterAsString));
+            var weaponTypeInfo = _itemRequirements.ArStrings.FirstOrDefault(l => l.SzLabel.Equals(localisationParameterAsString));
             if (weaponTypeInfo != null)
             {
-                string skillCategoryLocalisation = weaponTypeInfo.szText;
+                string skillCategoryLocalisation = weaponTypeInfo.SzText;
                 affix.Description = affix.Description.Replace("{VALUE1}", skillCategoryLocalisation);
             }
-            else 
+            else
             {
                 Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {localisationParameterAsString} not found.");
             }
-        }
-
-        private void SaveAffixes(string language)
-        {
-            // Create export list without any duplicates
-            var affixInfoList = _affixInfoDictionary[language];
-            var affixInfoListExport = new List<AffixInfo>();
-            foreach (var affixInfo in affixInfoList)
-            {
-                if (affixInfoListExport.Any(a => a.DescriptionClean.Equals(affixInfo.DescriptionClean))) continue;
-
-                affixInfoListExport.Add(affixInfo);
-            }
-
-            string fileName = $"Data/Affixes.{language}.json";
-            string path = Path.GetDirectoryName(fileName) ?? string.Empty;
-            Directory.CreateDirectory(path);
-
-            using FileStream stream = File.Create(fileName);
-            var options = new JsonSerializerOptions { WriteIndented = true };
-            options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
-            JsonSerializer.Serialize(stream, affixInfoListExport, options);
         }
 
         private void UpdateAffixInfoWithTuningPrisms(List<AffixInfo> affixInfoList)
@@ -1453,14 +952,14 @@ namespace D4DataParser.Parsers
                 r.FileName.Contains("Tempering_Generic_Offensive", StringComparison.OrdinalIgnoreCase) ||
                 r.FileName.Contains("Tempering_Necro_Offensive", StringComparison.OrdinalIgnoreCase) ||
                 r.FileName.Contains("Tempering_Paladin_Offensive", StringComparison.OrdinalIgnoreCase) ||
-                r.FileName.Contains("Tempering_Rogue_Offensive", StringComparison.OrdinalIgnoreCase) ||                
+                r.FileName.Contains("Tempering_Rogue_Offensive", StringComparison.OrdinalIgnoreCase) ||
                 r.FileName.Contains("Tempering_Sorc_Offensive", StringComparison.OrdinalIgnoreCase) ||
                 r.FileName.Contains("Tempering_Spiritborn_Offensive", StringComparison.OrdinalIgnoreCase) ||
                 r.FileName.Contains("Tempering_War_", StringComparison.OrdinalIgnoreCase)).ToList();
 
             var offensiveAffixes = offensiveRecipes
-                .SelectMany(r => r.TemperingData.ARTemperedAffixes)
-                .Select(a => a.SnoAffix.name).ToList();
+                .SelectMany(r => r.TemperingData.ArTemperedAffixes)
+                .Select(a => a.SnoAffix.Name).ToList();
 
             foreach (var affixInfo in affixInfoList)
             {
@@ -1533,8 +1032,8 @@ namespace D4DataParser.Parsers
                 r.FileName.Contains("Tempering_Spiritborn_Defensive", StringComparison.OrdinalIgnoreCase)).ToList();
 
             var defensiveAffixes = defensiveRecipes
-                .SelectMany(r => r.TemperingData.ARTemperedAffixes)
-                .Select(a => a.SnoAffix.name).ToList();
+                .SelectMany(r => r.TemperingData.ArTemperedAffixes)
+                .Select(a => a.SnoAffix.Name).ToList();
 
             foreach (var affixInfo in affixInfoList)
             {
@@ -1556,7 +1055,7 @@ namespace D4DataParser.Parsers
                 "Damage_Percent_Reduction_From_Targets_With_Skill_Tag",
                 "Damage_Reduction",
                 "Damage_Reduction_At_High_Health",
-                "Damage_Reduction_At_Low_Health",                
+                "Damage_Reduction_At_Low_Health",
                 "Damage_Reduction_From_Far",
                 "Damage_Reduction_From_Near",
                 "Damage_Reduction_While_Having_Shield",
@@ -1602,8 +1101,8 @@ namespace D4DataParser.Parsers
                 r.FileName.Contains("Tempering_Spiritborn_Resource", StringComparison.OrdinalIgnoreCase)).ToList();
 
             var resourceAffixes = resourceRecipes
-                .SelectMany(r => r.TemperingData.ARTemperedAffixes)
-                .Select(a => a.SnoAffix.name).ToList();
+                .SelectMany(r => r.TemperingData.ArTemperedAffixes)
+                .Select(a => a.SnoAffix.Name).ToList();
 
             foreach (var affixInfo in affixInfoList)
             {
@@ -1621,7 +1120,7 @@ namespace D4DataParser.Parsers
             {
                 "Resource_All_Primary_Max_Bonus",
                 "Resource_On_Kill",
-                "Resource_Regen_Per_Second"                
+                "Resource_Regen_Per_Second"
             };
 
             foreach (var affixInfo in affixInfoList)
@@ -1651,8 +1150,8 @@ namespace D4DataParser.Parsers
                 r.FileName.Contains("Tempering_Spiritborn_Mobility", StringComparison.OrdinalIgnoreCase)).ToList();
 
             var mobilityAffixes = mobilityRecipes
-                .SelectMany(r => r.TemperingData.ARTemperedAffixes)
-                .Select(a => a.SnoAffix.name).ToList();
+                .SelectMany(r => r.TemperingData.ArTemperedAffixes)
+                .Select(a => a.SnoAffix.Name).ToList();
 
             foreach (var affixInfo in affixInfoList)
             {
@@ -1678,8 +1177,8 @@ namespace D4DataParser.Parsers
                 r.FileName.Contains("Tempering_Spiritborn_Utility", StringComparison.OrdinalIgnoreCase)).ToList();
 
             var utilityAffixes = utilityRecipes
-                .SelectMany(r => r.TemperingData.ARTemperedAffixes)
-                .Select(a => a.SnoAffix.name).ToList();
+                .SelectMany(r => r.TemperingData.ArTemperedAffixes)
+                .Select(a => a.SnoAffix.Name).ToList();
 
             foreach (var affixInfo in affixInfoList)
             {
@@ -1802,9 +1301,31 @@ namespace D4DataParser.Parsers
             }
         }
 
-        private void ValidateAffixes(string language)
+        private void SaveAffixes(string languageId)
         {
-            var affixInfoList = _affixInfoDictionary[language];
+            // Create export list without any duplicates
+            var affixInfoList = _affixInfoDictionary[languageId];
+            var affixInfoListExport = new List<AffixInfo>();
+            foreach (var affixInfo in affixInfoList)
+            {
+                if (affixInfoListExport.Any(a => a.DescriptionClean.Equals(affixInfo.DescriptionClean))) continue;
+
+                affixInfoListExport.Add(affixInfo);
+            }
+
+            string fileName = $"Data/Affixes.{languageId}.json";
+            string path = Path.GetDirectoryName(fileName) ?? string.Empty;
+            Directory.CreateDirectory(path);
+
+            using FileStream stream = File.Create(fileName);
+            var options = new JsonSerializerOptions { WriteIndented = true };
+            options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+            JsonSerializer.Serialize(stream, affixInfoListExport, options);
+        }
+
+        private void ValidateAffixes(string languageId)
+        {
+            var affixInfoList = _affixInfoDictionary[languageId];
             foreach (var affixInfo in affixInfoList)
             {
                 if (affixInfo.Description.Contains("{") || affixInfo.Description.Contains("}"))
@@ -1814,6 +1335,7 @@ namespace D4DataParser.Parsers
             }
         }
 
+        #endregion
+
     }
-    #endregion
 }

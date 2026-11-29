@@ -1,58 +1,39 @@
-﻿using D4DataParser.Entities;
-using D4DataParser.Entities.D4Data;
+﻿using D4DataParser.Entities.Json;
+using D4DataParser.Entities.Output;
 using D4DataParser.Helpers;
-using D4DataParser.Mappings;
+using D4DataParser.Interfaces;
+using D4DataParser.Messages;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace D4DataParser.Parsers
 {
-    /// <summary>
-    /// Provides functionality for parsing and processing unique item data from game files.
-    /// </summary>
-    /// <remarks>
-    /// Parser loops through all items using _uniqueItemDictionary. That is based on CoreTOC.dat.json section 42. The list is filtered by only acception entries starting with Item_ and containing _Unique_.
-    ///
-    /// The item data for each entry is found using _itemMetaJsonList. That is based on the files available in \json\base\meta\Item\.
-    /// Entries from _uniqueItemDictionary and _itemMetaJsonList match when the value from _uniqueItemDictionary matches the __fileName__ property of _itemMetaJsonList.
-    ///
-    /// e.g.
-    /// Item_1HAxe_Unique_Generic_001
-    /// "__fileName__": "base/meta/Item/1HAxe_Unique_Generic_001.itm",
-    /// 
-    /// For each item the passive power(affix) is located using the arForcedAffixes property of _itemMetaJsonList.
-    /// 
-    /// Results are saved in uniqueInfoList of type UniqueInfo.
-    /// 
-    /// Localisation data:
-    /// Loops through each item in the uniqueInfoList. Looks for data in json\enUS_Text\meta\StringList\.
-    /// </remarks>
     public class UniqueParser
     {
-        private string _d4dataPath = string.Empty;
-        private string _language = string.Empty;
-        private List<string> _languages = new List<string>();
+        private readonly ILanguageManager _languageManager;
+        private readonly ISettingsManager _settingsManager;
+
+        private string _languageId = string.Empty;
         private Dictionary<string, List<UniqueInfo>> _uniqueInfoDictionary = new Dictionary<string, List<UniqueInfo>>();
 
         // D4Data repo data
-        private Dictionary<int, string> _uniqueItemDictionary = new Dictionary<int, string>();
         private List<AffixMeta> _affixMetaJsonList = new List<AffixMeta>();
         private List<ItemMeta> _itemMetaJsonList = new List<ItemMeta>();
+        private Dictionary<long, string> _uniqueItemDictionary = new Dictionary<long, string>();
 
         // Start of Constructors region
 
         #region Constructors
 
-        public UniqueParser()
+        public UniqueParser(ILanguageManager languageManager, ISettingsManager settingsManager)
         {
-            // Init languages
-            InitLocalisations();
+            _languageManager = languageManager;
+            _settingsManager = settingsManager;
         }
 
         #endregion
@@ -67,12 +48,7 @@ namespace D4DataParser.Parsers
 
         #region Properties
 
-        public string CoreTOCPath
-        {
-            get => $"{_d4dataPath}json\\base\\CoreTOC.dat.json";
-        }
-
-        public string D4dataPath { get => _d4dataPath; set => _d4dataPath = value; }
+        public string GameDataJsonPath => _settingsManager.Settings.GameDataJsonPath;
 
         #endregion
 
@@ -86,183 +62,150 @@ namespace D4DataParser.Parsers
 
         #region Methods
 
-        private void InitLocalisations()
-        {
-            _languages.Clear();
-
-            // TODO: - DEV - Enable languages for release
-            _languages.Add("deDE");
-            _languages.Add("enUS");
-            _languages.Add("esES");
-            _languages.Add("esMX");
-            _languages.Add("frFR");
-            _languages.Add("itIT");
-            _languages.Add("jaJP");
-            _languages.Add("koKR");
-            _languages.Add("plPL");
-            _languages.Add("ptBR");
-            _languages.Add("ruRU");
-            _languages.Add("trTR");
-            _languages.Add("zhCN");
-            _languages.Add("zhTW");
-        }
-
         public void Parse()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var elapsedMs = watch.ElapsedMilliseconds;
 
-            // Reset
-            _uniqueItemDictionary.Clear();
-            _itemMetaJsonList.Clear();
-            _affixMetaJsonList.Clear();
-            _uniqueInfoDictionary.Clear();
+            // Parse CoreTOC.dat.json -- Sigils
+            string coreTOCPath = $"{GameDataJsonPath}\\base\\CoreTOC.dat.json";
+            int coreTocGroupIndex = 42;
+            var jsonAsText = File.ReadAllText(coreTOCPath);
+            var coreTocDictionary =
+                System.Text.Json.JsonSerializer.Deserialize<Dictionary<long, Dictionary<long, string>>>(jsonAsText) ??
+                new Dictionary<long, Dictionary<long, string>>();
+            var uniqueDictionary = coreTocDictionary.ContainsKey(coreTocGroupIndex)
+                ? coreTocDictionary[coreTocGroupIndex]
+                : new Dictionary<long, string>();
 
-            // Parse CoreTOC.dat.json
-            var jsonAsText = File.ReadAllText(CoreTOCPath);
-            var coreTOC = System.Text.Json.JsonSerializer.Deserialize<Dictionary<int, Dictionary<int, string>>>(jsonAsText);
-            var coreTOCUniques = coreTOC[42];
-
-            foreach (var item in coreTOCUniques.Where(kvp =>
-                !kvp.Value.StartsWith("Item_", StringComparison.InvariantCultureIgnoreCase) ||
-                !kvp.Value.Contains("_Unique_", StringComparison.InvariantCultureIgnoreCase) ||
-                kvp.Value.Contains("_TEST_", StringComparison.InvariantCultureIgnoreCase) ||
-                kvp.Value.Contains("_NoPowers", StringComparison.InvariantCultureIgnoreCase) ||
-                kvp.Value.Contains("Item_S10", StringComparison.InvariantCultureIgnoreCase)).ToList()) // From season 10 unique feature where unique aspects could be found on other item slots.
+            foreach (var item in uniqueDictionary.Where(kvp =>
+                         !kvp.Value.StartsWith("Item_", StringComparison.InvariantCultureIgnoreCase) ||
+                         !kvp.Value.Contains("_Unique_", StringComparison.InvariantCultureIgnoreCase) ||
+                         kvp.Value.Contains("_TEST_", StringComparison.InvariantCultureIgnoreCase) ||
+                         kvp.Value.Contains("_NoPowers", StringComparison.InvariantCultureIgnoreCase) ||
+                         kvp.Value.Contains("Item_S10", StringComparison.InvariantCultureIgnoreCase)).ToList())
+                // Item_S10: From season 10 unique feature where unique aspects could be found on other item slots.
             {
-                coreTOCUniques.Remove(item.Key);
+                uniqueDictionary.Remove(item.Key);
             }
-            _uniqueItemDictionary = coreTOCUniques;
 
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (CoreTOC.dat): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
+            _uniqueItemDictionary = uniqueDictionary;
 
-            // Parse .\d4data\json\base\meta\Item\
+            // Register the parser converters
+            var options = new JsonSerializerOptions();
+            options.Converters.Add(new BoolConverter());
+            options.Converters.Add(new UIntConverter());
+
+            // Parse .\base\meta\Item\
             _itemMetaJsonList = new List<ItemMeta>();
-            var directory = $"{Path.GetDirectoryName(CoreTOCPath)}\\meta\\Item\\";
+            var directory = $"{GameDataJsonPath}\\base\\meta\\Item\\";
             if (Directory.Exists(directory))
             {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
-                foreach (string fileName in fileEntries)
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                foreach (var fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var itemMetaJson = JsonSerializer.Deserialize<ItemMeta>(stream, options) ?? new ItemMeta();
-                            _itemMetaJsonList.Add(itemMetaJson);
-                        }
+                        var itemMetaJson = JsonSerializer.Deserialize<ItemMeta>(stream, options) ?? new ItemMeta();
+                        _itemMetaJsonList.Add(itemMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Item folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            // Parse .\d4data\json\base\meta\Affix\
+            // Parse .\base\meta\Affix\
             _affixMetaJsonList = new List<AffixMeta>();
-            directory = $"{Path.GetDirectoryName(CoreTOCPath)}\\meta\\Affix\\";
+            directory = $"{GameDataJsonPath}\\base\\meta\\Affix\\";
             if (Directory.Exists(directory))
             {
-                var fileEntries = Directory.EnumerateFiles(directory).Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                var fileEntries = Directory.EnumerateFiles(directory)
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 foreach (string fileName in fileEntries)
                 {
-                    using (FileStream? stream = File.OpenRead(fileName))
+                    using (FileStream stream = File.OpenRead(fileName))
                     {
-                        if (stream != null)
-                        {
-                            // create the options
-                            var options = new JsonSerializerOptions()
-                            {
-                                WriteIndented = true
-                            };
-                            // register the converter
-                            //options.Converters.Add(new BoolConverter());
-                            options.Converters.Add(new UIntConverter());
-
-                            var affixMetaJson = JsonSerializer.Deserialize<AffixMeta>(stream, options) ?? new AffixMeta();
-                            _affixMetaJsonList.Add(affixMetaJson);
-                        }
+                        var affixMetaJson = JsonSerializer.Deserialize<AffixMeta>(stream, options) ?? new AffixMeta();
+                        _affixMetaJsonList.Add(affixMetaJson);
                     }
                 }
             }
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Affix folder): {watch.ElapsedMilliseconds - elapsedMs}");
-            elapsedMs = watch.ElapsedMilliseconds;
 
-            foreach (var language in _languages)
+            // Parse language specific files.
+            foreach (var language in _languageManager.Languages)
             {
-                if (Directory.Exists($"{_d4dataPath}json\\{language}_Text\\meta\\StringList\\"))
+                if (language.IsEnabled)
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language}");
-                    ParseByLanguage(language);
+                    if (Directory.Exists($"{GameDataJsonPath}\\{language.Id}_Text\\meta\\StringList\\"))
+                    {
+                        Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})");
+                        BasicNotifier.Info($"{MethodBase.GetCurrentMethod()?.Name}: {language.Name} ({language.Id})",
+                            false);
+                        ParseByLanguage(language.Id);
+                    }
+                    else
+                    {
+                        Debug.WriteLine(
+                            $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not available.");
+                    }
                 }
                 else
                 {
-                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language}, not available.");
-                }   
+                    Debug.WriteLine(
+                        $"{MethodBase.GetCurrentMethod()?.Name}: Skipped {language.Name} ({language.Id}), not enabled.");
+                }
             }
 
             watch.Stop();
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Total): {watch.ElapsedMilliseconds}");
+            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time: {watch.ElapsedMilliseconds}");
         }
 
-        private void ParseByLanguage(string language)
+        private void ParseByLanguage(string languageId)
         {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            var elapsedMs = watch.ElapsedMilliseconds;
-
-            _language = language;
+            _languageId = languageId;
 
             var uniqueInfoList = new List<UniqueInfo>();
-            _uniqueInfoDictionary[language] = uniqueInfoList;
+            _uniqueInfoDictionary[languageId] = uniqueInfoList;
             foreach (var item in _uniqueItemDictionary)
             {
                 string idNameItem = item.Value.Substring(5);
-                var itemMeta = _itemMetaJsonList.FirstOrDefault(i => i.__fileName__.EndsWith($"{idNameItem}.itm"));
+                var itemMeta = _itemMetaJsonList.FirstOrDefault(i => i.FileName.EndsWith($"{idNameItem}.itm"));
 
                 Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Validating ({item.Key}) {item.Value}");
 
                 if (itemMeta == null)
                 {
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. Item file not found: {idNameItem}.itm");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. Item file not found: {idNameItem}.itm. {item.Key} {item.Value}", false);
                     continue;
                 }
 
-
                 // Find affix with a snoPassivePower
-                foreach (var forcedAffix in itemMeta.arForcedAffixes)
+                foreach (var forcedAffix in itemMeta.ArForcedAffixes)
                 {
-                    int idSno = forcedAffix.__raw__;
-                    string idName = forcedAffix.name;
-                    var affixMeta = _affixMetaJsonList.FirstOrDefault(a => a.__snoID__ == idSno);
+                    int idSno = forcedAffix.Raw;
+                    string idName = forcedAffix.Name;
+                    var affixMeta = _affixMetaJsonList.FirstOrDefault(a => a.SnoId == idSno);
 
                     if (affixMeta == null)
                     {
                         Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. Affix not found. {idSno} {idName}");
+                        BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. Affix not found. {idSno} {idName}", false);
                         continue;
                     }
 
                     // Skip all normal affixes. Only need the aspect.
-                    if (affixMeta.snoPassivePower == null && affixMeta.eMagicType == 0) continue;
+                    if (affixMeta.SnoPassivePower == null && affixMeta.EMagicType == 0) continue;
 
-                    string idNameItemActor = itemMeta.snoActor.name;
+                    string idNameItemActor = itemMeta.SnoActor.Name;
                     uniqueInfoList.Add(new UniqueInfo
                     {
                         IdSno = idSno.ToString(),
                         IdName = idName,
                         IdNameItem = idNameItem,
                         IdNameItemActor = idNameItemActor,
-                        AllowedForPlayerClass = affixMeta.fAllowedForPlayerClass,
-                        AllowedItemLabels = affixMeta.arAllowedItemLabels,
-                        MagicType = affixMeta.eMagicType
+                        AllowedForPlayerClass = affixMeta.AllowedForPlayerClass,
+                        AllowedItemLabels = affixMeta.ArAllowedItemLabels,
+                        MagicType = affixMeta.EMagicType
                     });
                 }
             }
@@ -274,13 +217,14 @@ namespace D4DataParser.Parsers
                 Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Processing ({unique.IdSno}) {unique.IdName} {unique.IdNameItem}");
 
                 // Find localisation data
-                string directory = $"{Path.GetDirectoryName(CoreTOCPath)}\\..\\{_language}_Text\\meta\\StringList\\";
+                string directory = $"{GameDataJsonPath}\\{languageId}_Text\\meta\\StringList\\";
                 string fileNameAffix = $"Affix_{unique.IdName}.stl.json";
                 string fileNameItem = $"Item_{unique.IdNameItem}.stl.json";
 
                 if (!File.Exists($"{directory}{fileNameItem}") || !File.Exists($"{directory}{fileNameAffix}"))
                 {
                     Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Skipped");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: Skipped. ({unique.IdSno}) {unique.IdName} {unique.IdNameItem}", false);
                     continue;
                 }
 
@@ -289,12 +233,12 @@ namespace D4DataParser.Parsers
                 var localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
                 if (localisation != null)
                 {
-                    var localisationName = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("name", StringComparison.OrdinalIgnoreCase));
+                    var localisationName = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("name", StringComparison.OrdinalIgnoreCase));
                     if (localisationName != null)
                     {
                         // Remove variants (no idea where to get the correct form, so using the first one for now)
-                        var names = localisationName.szText.Contains("]") ? localisationName.szText.Split(new char[] { '[', ']' }, StringSplitOptions.RemoveEmptyEntries) : [];
-                        unique.Name = names.Count() > 1 ? names[1] : localisationName.szText;
+                        var names = localisationName.SzText.Contains("]") ? localisationName.SzText.Split(new char[] { '[', ']' }, StringSplitOptions.RemoveEmptyEntries) : [];
+                        unique.Name = names.Count() > 1 ? names[1] : localisationName.SzText;
                         unique.Name = unique.Name.Trim();
                     }
                 }
@@ -304,24 +248,31 @@ namespace D4DataParser.Parsers
                 localisation = JsonSerializer.Deserialize<Localisation>(jsonAsText);
                 if (localisation != null)
                 {
-                    var localisationDesc = localisation.arStrings.FirstOrDefault(l => l.szLabel.Equals("desc", StringComparison.OrdinalIgnoreCase));
+                    var localisationDesc = localisation.ArStrings.FirstOrDefault(l => l.SzLabel.Equals("desc", StringComparison.OrdinalIgnoreCase));
                     if (localisationDesc != null)
                     {
-                        unique.Localisation = localisationDesc.szText;
-                        unique.Description = localisationDesc.szText;
+                        unique.Localisation = localisationDesc.SzText;
+                        unique.Description = localisationDesc.SzText;
+
+                        unique.Description = ParserHelpers.RemoveTextStyling(unique.Description);
+                        unique.Description = ParserHelpers.ReplaceNumericPlaceholders(unique.Description);
+                        unique.Description = ParserHelpers.ApplyStringPlaceholderMappings(unique.Description);
+                        unique.DescriptionClean = ParserHelpers.CleanupDescription(unique.Description);
                     }
                 }
             }
 
-            // Remove skipped
+            // Remove - Skipped
             uniqueInfoList.RemoveAll(u => string.IsNullOrWhiteSpace(u.Localisation) || string.IsNullOrWhiteSpace(u.Name));
-            // Remove not implemented
+
+            // Remove - Not implemented
             uniqueInfoList.RemoveAll(u => u.Localisation.Length < 20); // For most languages set as TBD.
             uniqueInfoList.RemoveAll(u => u.Name.StartsWith("PH"));
             uniqueInfoList.RemoveAll(u => u.Name.StartsWith("(PH)"));
             uniqueInfoList.RemoveAll(u => u.Name.StartsWith("[PH]"));
             uniqueInfoList.RemoveAll(u => u.Name.StartsWith("[ph_"));
-            // Remove test items
+
+            // Remove - Test items
             uniqueInfoList.RemoveAll(u =>
                 u.IdNameItem.Equals("Gloves_Unique_Barbarian_099") ||
                 u.IdNameItem.Equals("Gloves_Unique_Druid_95") ||
@@ -334,12 +285,6 @@ namespace D4DataParser.Parsers
                 u.IdNameItem.Equals("Helm_Unique_Rogue_95") ||
                 u.IdNameItem.Equals("Pants_Unique_Barbarian_099")
             );
-
-            // Replace numeric value placeholders
-            ReplacePlaceholders();
-
-            // Add a cleaned up description for fuzzy searches.
-            AddCleanDescription();
 
             // Sort
             uniqueInfoList.Sort((x, y) =>
@@ -393,19 +338,19 @@ namespace D4DataParser.Parsers
                 uniqueInfo.IdNameItem = string.Join(";", uniqueInfo.IdNameItemList);
             }
 
-            // Save
-            SaveUniques();
-
-            ValidateUniques(language);
-
-            Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Elapsed time (Total): {watch.ElapsedMilliseconds}");
-            watch.Stop();
+            SaveUniques(languageId);
+            ValidateUniques(languageId);
         }
 
-        private void SaveUniques()
+        public List<UniqueInfo> GetUniques(string languageId)
+        {
+            return _uniqueInfoDictionary[languageId];
+        }
+
+        private void SaveUniques(string languageId)
         {
             // Create export list without any duplicates
-            var uniqueInfoList = _uniqueInfoDictionary[_language];
+            var uniqueInfoList = _uniqueInfoDictionary[languageId];
             var uniqueInfoListExport = new List<UniqueInfo>();
             foreach (var uniqueInfo in uniqueInfoList)
             {
@@ -414,7 +359,7 @@ namespace D4DataParser.Parsers
                 uniqueInfoListExport.Add(uniqueInfo);
             }
 
-            string fileName = $"Data/Uniques.{_language}.json";
+            string fileName = $"Data/Uniques.{languageId}.json";
             string path = Path.GetDirectoryName(fileName) ?? string.Empty;
             Directory.CreateDirectory(path);
 
@@ -424,82 +369,21 @@ namespace D4DataParser.Parsers
             JsonSerializer.Serialize(stream, uniqueInfoListExport, options);
         }
 
-        private void ValidateUniques(string language)
+        private void ValidateUniques(string languageId)
         {
-            var uniqueInfoList = _uniqueInfoDictionary[language];
-            var uniqueInfoListExport = new List<UniqueInfo>();
+            var uniqueInfoList = _uniqueInfoDictionary[languageId];
             foreach (var uniqueInfo in uniqueInfoList)
             {
-                if (uniqueInfoListExport.Any(a => a.DescriptionClean.Equals(uniqueInfo.DescriptionClean))) continue;
-
-                uniqueInfoListExport.Add(uniqueInfo);
-            }
-
-            var duplicates = uniqueInfoListExport.GroupBy(a => a.Name).Where(a => a.Count() > 1);
-            if (duplicates.Any())
-            {
-                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: Duplicates found!");
-
-                foreach (var group in duplicates)
+                if (uniqueInfo.Description.Contains("{") || uniqueInfo.Description.Contains("}") ||
+                    uniqueInfo.Description.Contains("[") || uniqueInfo.Description.Contains("]") ||
+                    uniqueInfo.Description.Contains("|4"))
                 {
-                    Console.WriteLine("Key: {0}", group.Key);
-                    foreach (var affixInfo in group)
-                    {
-                        Debug.WriteLine($"{affixInfo.IdName}: {affixInfo.Name}");
-                    }
-                }
-            }
-            else
-            {
-                Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: No duplicates found!");
-            }
-        }
-
-        private void AddCleanDescription()
-        {
-            var uniqueInfoList = _uniqueInfoDictionary[_language];
-
-            foreach (var aspect in uniqueInfoList)
-            {
-                aspect.DescriptionClean = aspect.Description.Replace("+", string.Empty);
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("#", string.Empty);
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("%", string.Empty);
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("\r\n", " ");
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace("  ", " ");
-                aspect.DescriptionClean = aspect.DescriptionClean.Replace(" .", ".");
-                aspect.DescriptionClean = aspect.DescriptionClean.Trim();
-            }
-        }
-
-        private void ReplacePlaceholders()
-        {
-            var uniqueInfoList = _uniqueInfoDictionary[_language];
-
-            // Note: https://regex101.com/
-
-            foreach (var unique in uniqueInfoList)
-            {
-                //string pattern = @"\[(.*?%+?.*?)\]";
-                //aspect.Description = Regex.Replace(aspect.Description, pattern, "#%");
-
-                //pattern = @"\[(.*?)\]";
-                //aspect.Description = Regex.Replace(aspect.Description, pattern, "#");
-
-                string pattern = @"\[([^%]+?)\]";
-                unique.Description = Regex.Replace(unique.Description, pattern, "#");
-
-                pattern = @"\[(.+?)\]";
-                unique.Description = Regex.Replace(unique.Description, pattern, "#%");
-
-                pattern = @"{(.*?)}";
-                unique.Description = Regex.Replace(unique.Description, pattern, string.Empty);
-
-                foreach (var placeholder in StringPlaceholderMappings.StringPlaceholder)
-                {
-                    unique.Description = unique.Description.Replace(placeholder.Key, placeholder.Value);
+                    Debug.WriteLine($"{MethodBase.GetCurrentMethod()?.Name}: {uniqueInfo.IdName}: missed formatting.");
+                    BasicNotifier.Warn($"{MethodBase.GetCurrentMethod()?.Name}: {uniqueInfo.IdName}: missed formatting.", false);
                 }
             }
         }
+
         #endregion
     }
 }
