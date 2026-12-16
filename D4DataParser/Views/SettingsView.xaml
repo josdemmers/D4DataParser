@@ -19,7 +19,7 @@
         <GroupBox Grid.Row="0" Header="Data" Margin="5">
             <StackPanel Orientation="Vertical">
                 <StackPanel Orientation="Horizontal">
-                    <Label Content="Binaries" Width="75"/>
+                    <Label Content="Binary" Width="75"/>
                     <ComboBox Width="150" ItemsSource="{Binding GameDataBinaryFilePaths}" 
                               Text="{Binding SelectedGameDataBinaryFilePath, UpdateSourceTrigger=PropertyChanged}"
                               IsEditable="True"/>
